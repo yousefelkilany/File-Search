@@ -420,7 +420,6 @@ impl FileSearchProvider {
             .filter(|t| !t.is_empty())
             .collect();
 
-        // Collect matches up to 100,000 entries
         let max_export = 100_000;
         let mut matches = Vec::with_capacity(max_export);
         {
@@ -447,8 +446,6 @@ impl FileSearchProvider {
                 let date_str = dt.format("%Y-%m-%d %H:%M");
                 let size_str = format!("{:>7}", format_size(*size));
 
-                // TSV Format:
-                // $1: size_bytes | $2: mtime_epoch | $3: fname | $4: pretty_size | $5: pretty_date | $6: full_path
                 let _ = writeln!(
                     w,
                     "{size}\t{mtime}\t{fname}\t{size_str}\t{date_str}\t{path}"
@@ -457,67 +454,11 @@ impl FileSearchProvider {
             let _ = w.flush();
         }
 
-        let script = r#"
-TAB=$'\t'
-DATA_FILE="/dev/shm/file_search_launch.tsv"
-
-sel=$(fzf --reverse \
-  --delimiter="$TAB" \
-  --with-nth="4,5,6" \
-  --nth="3,6" \
-  --tiebreak=index \
-  --prompt="Files [Date ▼] > " \
-  --header="Enter: open | ^O: dir | ^Y: copy | ^R: strict/fuzzy | Alt-M: date | Alt-S: size | Alt-N: name" \
-  --expect=ctrl-o,ctrl-y \
-  --bind="alt-m:reload(sort -t\"$TAB\" -k2,2nr \"$DATA_FILE\")+change-prompt(Files [Date ▼] > )" \
-  --bind="alt-s:reload(sort -t\"$TAB\" -k1,1nr \"$DATA_FILE\")+change-prompt(Files [Size ▼] > )" \
-  --bind="alt-n:reload(sort -t\"$TAB\" -k3,3f \"$DATA_FILE\")+change-prompt(Files [Name ▲] > )" \
-  --bind="alt-p:reload(sort -t\"$TAB\" -k6,6 \"$DATA_FILE\")+change-prompt(Files [Path ▲] > )" \
-  --bind="ctrl-r:toggle-sort" \
-  --bind="ctrl-/:toggle-preview" \
-  --preview='if [ -d {6} ]; then ls -la --color=always {6}; else file {6}; echo ""; head -n 40 {6} 2>/dev/null; fi' \
-  --preview-window="right:50%:hidden" \
-  < "$DATA_FILE")
-
-key=$(head -1 <<< "$sel")
-raw=$(tail -n +2 <<< "$sel")
-
-if [ -n "$raw" ]; then
-  IFS=$'\t' read -r _ _ _ _ _ file <<< "$raw"
-
-  if [ -n "$file" ]; then
-    case "$key" in
-      ctrl-o)
-        if command -v nautilus >/dev/null 2>&1; then
-          nautilus --select "$file" >/dev/null 2>&1 &
-        else
-          gio open "$(dirname "$file")" >/dev/null 2>&1 &
-        fi
-        disown -a 2>/dev/null || true
-        ;;
-      ctrl-y)
-        if command -v wl-copy >/dev/null 2>&1; then
-          printf "%s" "$file" | wl-copy
-          command -v notify-send >/dev/null 2>&1 && notify-send "Fast File Search" "Copied to clipboard: $file"
-        elif command -v xclip >/dev/null 2>&1; then
-          printf "%s" "$file" | xclip -selection clipboard
-        fi
-        ;;
-      *)
-        gio open "$file" >/dev/null 2>&1 &
-        disown -a 2>/dev/null || true
-        ;;
-    esac
-  fi
-fi
-
-exit 0
-"#;
-
+        // Clean, direct invocation of the UI companion script
         if let Some((term, term_args)) = find_terminal() {
             let mut cmd = Command::new(term);
             cmd.args(term_args);
-            cmd.args(["bash", "-c", script]);
+            cmd.args(["fast-file-search-fzf", tmp_path]);
             let _ = cmd.spawn();
         }
     }

@@ -13,6 +13,7 @@ cargo build --release
 
 echo "==> Installing binary and GNOME Shell search provider config (requires sudo)..."
 sudo install -Dm755 target/release/file-search-provider /usr/local/bin/file-search-provider
+sudo install -Dm755 data/file-search-fzf /usr/local/bin/fast-file-search-fzf
 sudo install -Dm644 data/org.local.FileSearch.search-provider.ini \
     /usr/local/share/gnome-shell/search-providers/org.local.FileSearch.search-provider.ini
 

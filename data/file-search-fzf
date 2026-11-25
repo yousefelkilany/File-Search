@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DATA_FILE="${1:-/dev/shm/file_search_launch.tsv}"
+
+if [[ ! -f "$DATA_FILE" ]]; then
+	exit 0
+fi
+
+TAB=$'\t'
+
+sel=$(fzf --reverse \
+	--delimiter="$TAB" \
+	--with-nth="4,5,6" \
+	--nth="3,6" \
+	--tiebreak=index \
+	--prompt="Files [Date ▼] > " \
+	--header="Enter: open | ^O: dir | ^Y: copy | ^R: strict/fuzzy | Alt-M: date | Alt-S: size | Alt-N: name" \
+	--expect=ctrl-o,ctrl-y \
+	--bind="alt-m:reload(sort -t\"$TAB\" -k2,2nr \"$DATA_FILE\")+change-prompt(Files [Date ▼] > )" \
+	--bind="alt-s:reload(sort -t\"$TAB\" -k1,1nr \"$DATA_FILE\")+change-prompt(Files [Size ▼] > )" \
+	--bind="alt-n:reload(sort -t\"$TAB\" -k3,3f \"$DATA_FILE\")+change-prompt(Files [Name ▲] > )" \
+	--bind="alt-p:reload(sort -t\"$TAB\" -k6,6 \"$DATA_FILE\")+change-prompt(Files [Path ▲] > )" \
+	--bind="ctrl-r:toggle-sort" \
+	--bind="ctrl-/:toggle-preview" \
+	--preview='if [ -d {6} ]; then ls -la --color=always {6}; else file {6}; echo ""; head -n 40 {6} 2>/dev/null; fi' \
+	--preview-window="right:50%:hidden" \
+	<"$DATA_FILE") || exit 0
+
+key=$(head -1 <<<"$sel")
+raw=$(tail -n +2 <<<"$sel")
+
+[[ -z "$raw" ]] && exit 0
+
+file=$(printf "%s" "$raw" | cut -f6-)
+[[ -z "$file" ]] && exit 0
+
+case "$key" in
+ctrl-o)
+	if [[ -d "$file" ]]; then
+		dir="$file"
+	else
+		dir="$(dirname "$file")"
+	fi
+
+	# Highlight file via D-Bus, fallback to opening parent directory
+	busctl --user call org.freedesktop.FileManager1 \
+		/org/freedesktop/FileManager1 \
+		org.freedesktop.FileManager1 \
+		ShowItems as 1 "file://$file" s "" >/dev/null 2>&1 || gio open "$dir" >/dev/null 2>&1
+	;;
+
+ctrl-y)
+	if command -v wl-copy >/dev/null 2>&1; then
+		printf "%s" "$file" | wl-copy
+		command -v notify-send >/dev/null 2>&1 && notify-send "Fast File Search" "Copied to clipboard: $file"
+	elif command -v xclip >/dev/null 2>&1; then
+		printf "%s" "$file" | xclip -selection clipboard
+	fi
+	;;
+
+*)
+	gio open "$file" >/dev/null 2>&1
+	;;
+esac

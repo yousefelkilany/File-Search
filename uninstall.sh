@@ -16,6 +16,7 @@ rm -f /dev/shm/file_list
 
 echo "==> Removing system files (requires sudo)..."
 sudo rm -f /usr/local/bin/file-search-provider
+sudo rm -f /usr/local/bin/fast-file-search-fzf
 sudo rm -f /usr/local/share/gnome-shell/search-providers/org.local.FileSearch.search-provider.ini
 
 systemctl --user daemon-reload
