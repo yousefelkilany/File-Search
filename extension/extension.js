@@ -12,17 +12,37 @@ import { Extension, InjectionManager } from 'resource:///org/gnome/shell/extensi
 const PROVIDER_ID = 'org.local.FileSearch.desktop';
 const NO_RESULTS_ID = '__NO_RESULTS__';
 
-function openTerminalInDir(dir) {
+function findTerminalInPath() {
     const candidates = ['ptyxis', 'kgx', 'gnome-terminal', 'x-terminal-emulator'];
-    const term = candidates.find(cmd => GLib.find_program_in_path(cmd) !== null);
+    return candidates.find(cmd => GLib.find_program_in_path(cmd) !== null) || null;
+}
+
+function openTerminalInDir(dir) {
+    const term = findTerminalInPath();
     if (!term) {
         Main.notify('Fast File Search', 'No supported terminal emulator found.');
         return;
     }
-
     const launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
     launcher.set_cwd(dir);
     launcher.spawnv([term]);
+}
+
+function findDragUtility() {
+    const home = GLib.get_home_dir();
+    const explicitPaths = [
+        `${home}/.cargo/bin/ripdrag`,
+        '/usr/local/bin/ripdrag',
+        '/usr/bin/ripdrag',
+        '/usr/local/bin/dragon-drop',
+        '/usr/local/bin/dragon',
+    ];
+    for (const p of explicitPaths) {
+        if (GLib.file_test(p, GLib.FileTest.IS_EXECUTABLE))
+            return p;
+    }
+    const candidates = ['ripdrag', 'dragon-drop', 'dragon'];
+    return candidates.find(cmd => GLib.find_program_in_path(cmd) !== null) || null;
 }
 
 export default class FileSearchMenuExtension extends Extension {
@@ -44,6 +64,14 @@ export default class FileSearchMenuExtension extends Extension {
                         return;
 
                     const menu = new PopupMenu.PopupMenu(this, 0.5, St.Side.TOP);
+
+                    // Prevent Down Arrow from toggling the menu
+                    this.disconnectObject(menu);
+                    this.connectObject('notify::mapped', () => {
+                        if (!this.mapped)
+                            menu.close();
+                    }, menu);
+
                     Main.uiGroup.add_child(menu.actor);
                     menu.actor.hide();
 
@@ -56,6 +84,23 @@ export default class FileSearchMenuExtension extends Extension {
                             path
                         );
                         Main.notify('Fast File Search', `Copied: ${path}`);
+                    });
+
+                    menu.addAction('Drag File', () => {
+                        const dragTool = findDragUtility();
+                        if (!dragTool) {
+                            Main.notify(
+                                'Fast File Search',
+                                'Drag tool not found. Install it: cargo install ripdrag'
+                            );
+                            return;
+                        }
+                        // -x exits automatically as soon as the file is dropped
+                        Gio.Subprocess.new(
+                            [dragTool, '-x', path],
+                            Gio.SubprocessFlags.NONE
+                        );
+                        Main.overview.hide();
                     });
 
                     menu.addAction('Open Location', () => {
@@ -103,22 +148,23 @@ export default class FileSearchMenuExtension extends Extension {
                         return Clutter.EVENT_PROPAGATE;
                     });
 
+                    const keyPressId = this.connect('key-press-event', (_actor, event) => {
+                        const symbol = event.get_key_symbol();
+                        const state = event.get_state();
+                        const isMenuKey = symbol === Clutter.KEY_Menu;
+                        const isShiftF10 = (state & Clutter.ModifierType.SHIFT_MASK) && (symbol === Clutter.KEY_F10);
+                        if (isMenuKey || isShiftF10) {
+                            menu.open(PopupAnimation.FULL);
+                            return Clutter.EVENT_STOP;
+                        }
+                        return Clutter.EVENT_PROPAGATE;
+                    });
+
                     this.connect('destroy', () => {
                         this.disconnect(pressId);
+                        this.disconnect(keyPressId);
                         menu.destroy();
                     });
-                };
-            }
-        );
-
-        this._injectionManager.overrideMethod(
-            Search.ListSearchResults.prototype,
-            '_getMaxDisplayedResults',
-            originalMethod => {
-                return function () {
-                    if (this.provider?.id === PROVIDER_ID)
-                        return 15; // show up to 15 rows instead of 5
-                    return originalMethod.call(this);
                 };
             }
         );

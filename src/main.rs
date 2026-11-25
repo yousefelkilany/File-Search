@@ -1,4 +1,3 @@
-use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -9,6 +8,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use chrono::{DateTime, Datelike, Local};
 use ignore::WalkBuilder;
+use rayon::prelude::*;
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use zbus::{interface, Connection};
 use zbus::{OwnedVariant, Variant};
@@ -20,6 +20,24 @@ struct FileEntry {
     path: Box<str>,
     mtime: u64,
     size: u64,
+}
+
+fn find_terminal() -> Option<(&'static str, &'static str)> {
+    let path = std::env::var_os("PATH")?;
+    let candidates = [
+        ("ptyxis", "--"),
+        ("kgx", "--"),
+        ("gnome-terminal", "--"),
+        ("x-terminal-emulator", "-e"),
+    ];
+    for (cmd, flag) in candidates {
+        for dir in std::env::split_paths(&path) {
+            if dir.join(cmd).is_file() {
+                return Some((cmd, flag));
+            }
+        }
+    }
+    None
 }
 
 #[inline]
@@ -361,7 +379,7 @@ impl FileSearchProvider {
                     clean_terms.is_empty()
                         || clean_terms.iter().all(|t| contains_ignore_case(&e.path, t))
                 })
-                .take(10_000)
+                .take(20_000)
                 .map(|e| e.path.to_string())
                 .collect()
         };
@@ -375,19 +393,64 @@ impl FileSearchProvider {
             let _ = w.flush();
         }
 
-        let _ = Command::new("gnome-terminal")
-            .args([
-                "--",
-                "bash",
-                "-c",
-                "sel=$(fzf < /dev/shm/file_search_launch); [ -n \"$sel\" ] && gio open \"$sel\"",
-            ])
-            .spawn();
+        let script = r#"
+sel=$(fzf --reverse \
+  --prompt="Files > " \
+  --header="Enter: open | Ctrl-O: dir | Ctrl-Y: copy | Esc: exit" \
+  --expect=ctrl-o,ctrl-y \
+  < /dev/shm/file_search_launch)
+key=$(head -1 <<< "$sel")
+file=$(tail -n +2 <<< "$sel")
+if [ -n "$file" ]; then
+  case "$key" in
+    ctrl-o)
+      if command -v nautilus >/dev/null 2>&1; then
+        nautilus --select "$file"
+      else
+        gio open "$(dirname "$file")"
+      fi
+      ;;
+    ctrl-y)
+      if command -v wl-copy >/dev/null 2>&1; then
+        printf "%s" "$file" | wl-copy
+        command -v notify-send >/dev/null 2>&1 && notify-send "Fast File Search" "Copied to clipboard: $file"
+      elif command -v xclip >/dev/null 2>&1; then
+        printf "%s" "$file" | xclip -selection clipboard
+      fi
+      ;;
+    *)
+      gio open "$file"
+      ;;
+  esac
+fi
+"#;
+
+        if let Some((term, flag)) = find_terminal() {
+            let _ = Command::new(term)
+                .args([flag, "bash", "-c", script])
+                .spawn();
+        }
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // If launched via desktop shortcut or terminal with --launch, trigger LaunchSearch via D-Bus
+    if std::env::args().any(|a| a == "--launch") {
+        let conn = Connection::session().await?;
+        let empty: Vec<String> = Vec::new();
+        let _ = conn
+            .call_method(
+                Some("org.local.FileSearch"),
+                "/org/local/FileSearch/SearchProvider",
+                Some("org.gnome.Shell.SearchProvider2"),
+                "LaunchSearch",
+                &(empty, 0u32),
+            )
+            .await?;
+        return Ok(());
+    }
+
     let index = Arc::new(RwLock::new(Vec::new()));
 
     let conn = Connection::session().await?;
@@ -401,14 +464,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         )
         .await?;
-
-    // let reply = conn
-    //     .request_name_with_flags("org.local.FileSearch", RequestNameFlags::DoNotQueue.into())
-    //     .await?;
-    // if reply != RequestNameReply::PrimaryOwner {
-    //     eprintln!("Another instance of file-search-provider is already running.");
-    //     return Ok(());
-    // }
 
     match conn
         .request_name_with_flags("org.local.FileSearch", RequestNameFlags::empty())
@@ -425,8 +480,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let refresh_index = Arc::clone(&index);
     tokio::spawn(async move {
         loop {
-            if let Ok(new_data) = tokio::task::spawn_blocking(|| build_index()).await {
-                // Drop old index first so peak memory doesn't double unnecessarily
+            if let Ok(new_data) = tokio::task::spawn_blocking(build_index).await {
                 let mut guard = refresh_index.write().unwrap();
                 *guard = Vec::new();
                 *guard = new_data;
