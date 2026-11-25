@@ -1,0 +1,11 @@
+[Unit]
+Description=Custom Rust File Search Provider for GNOME Shell
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/bin/file-search-provider
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,7 @@
+{
+  "uuid": "file-search-menu@local",
+  "name": "Fast File Search Context Menu",
+  "description": "Adds a right-click context menu to Fast File Search results in Overview",
+  "shell-version": ["46", "47", "48"],
+  "version": 1
+}

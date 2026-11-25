@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.local.FileSearch
+Exec=/usr/local/bin/file-search-provider
+SystemdService=file-search-provider.service

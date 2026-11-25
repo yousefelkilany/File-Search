@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Fast File Search
+Icon=system-search
+Exec=/usr/local/bin/file-search-provider
