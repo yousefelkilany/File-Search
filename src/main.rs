@@ -22,18 +22,67 @@ struct FileEntry {
     size: u64,
 }
 
-fn find_terminal() -> Option<(&'static str, &'static str)> {
+struct TermSpec {
+    cmd: &'static str,
+    args: &'static [&'static str],
+}
+
+fn find_terminal() -> Option<(&'static str, &'static [&'static str])> {
     let path = std::env::var_os("PATH")?;
     let candidates = [
-        ("ptyxis", "--"),
-        ("kgx", "--"),
-        ("gnome-terminal", "--"),
-        ("x-terminal-emulator", "-e"),
+        // Ptyxis (GNOME 48 default on Debian 13) - launches in a spacious maximized window
+        TermSpec {
+            cmd: "ptyxis",
+            args: &["--new-window", "--maximize", "--"],
+        },
+        // GNOME Terminal - opens comfortable 140 columns x 38 rows (or use "--maximize")
+        TermSpec {
+            cmd: "gnome-terminal",
+            args: &["--geometry=140x38", "--"],
+        },
+        // Alacritty (explicit columns and lines)
+        TermSpec {
+            cmd: "alacritty",
+            args: &[
+                "-o",
+                "window.dimensions.columns=140",
+                "-o",
+                "window.dimensions.lines=38",
+                "-e",
+            ],
+        },
+        // Kitty (explicit initial width and height in px)
+        TermSpec {
+            cmd: "kitty",
+            args: &[
+                "-o",
+                "initial_window_width=1350",
+                "-o",
+                "initial_window_height=850",
+                "--",
+            ],
+        },
+        // Foot
+        TermSpec {
+            cmd: "foot",
+            args: &["-w", "1350x850", "--"],
+        },
+        // GNOME Console (kgx)
+        TermSpec {
+            cmd: "kgx",
+            args: &["--"],
+        },
+        // Generic fallback
+        TermSpec {
+            cmd: "x-terminal-emulator",
+            args: &["-geometry", "140x38", "-e"],
+        },
     ];
-    for (cmd, flag) in candidates {
+
+    for spec in candidates {
         for dir in std::env::split_paths(&path) {
-            if dir.join(cmd).is_file() {
-                return Some((cmd, flag));
+            if dir.join(spec.cmd).is_file() {
+                return Some((spec.cmd, spec.args));
             }
         }
     }
@@ -371,64 +420,105 @@ impl FileSearchProvider {
             .filter(|t| !t.is_empty())
             .collect();
 
-        let matches: Vec<String> = {
+        // Collect matches up to 100,000 entries
+        let max_export = 100_000;
+        let mut matches = Vec::with_capacity(max_export);
+        {
             let entries = self.index.read().unwrap();
-            entries
-                .iter()
-                .filter(|e| {
-                    clean_terms.is_empty()
-                        || clean_terms.iter().all(|t| contains_ignore_case(&e.path, t))
-                })
-                .take(20_000)
-                .map(|e| e.path.to_string())
-                .collect()
-        };
+            for e in entries.iter() {
+                if clean_terms.is_empty()
+                    || clean_terms.iter().all(|t| contains_ignore_case(&e.path, t))
+                {
+                    matches.push((e.size, e.mtime, e.path.clone()));
+                    if matches.len() >= max_export {
+                        break;
+                    }
+                }
+            }
+        }
 
-        let tmp_path = "/dev/shm/file_search_launch";
+        let tmp_path = "/dev/shm/file_search_launch.tsv";
         if let Ok(f) = File::create(tmp_path) {
             let mut w = BufWriter::new(f);
-            for path in &matches {
-                let _ = writeln!(w, "{path}");
+            for (size, mtime, path) in &matches {
+                let p = Path::new(&**path);
+                let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let dt: DateTime<Local> = DateTime::from(UNIX_EPOCH + Duration::from_secs(*mtime));
+                let date_str = dt.format("%Y-%m-%d %H:%M");
+                let size_str = format!("{:>7}", format_size(*size));
+
+                // TSV Format:
+                // $1: size_bytes | $2: mtime_epoch | $3: fname | $4: pretty_size | $5: pretty_date | $6: full_path
+                let _ = writeln!(
+                    w,
+                    "{size}\t{mtime}\t{fname}\t{size_str}\t{date_str}\t{path}"
+                );
             }
             let _ = w.flush();
         }
 
         let script = r#"
+TAB=$'\t'
+DATA_FILE="/dev/shm/file_search_launch.tsv"
+
 sel=$(fzf --reverse \
-  --prompt="Files > " \
-  --header="Enter: open | Ctrl-O: dir | Ctrl-Y: copy | Esc: exit" \
+  --delimiter="$TAB" \
+  --with-nth="4,5,6" \
+  --nth="3,6" \
+  --tiebreak=index \
+  --prompt="Files [Date ▼] > " \
+  --header="Enter: open | ^O: dir | ^Y: copy | ^R: strict/fuzzy | Alt-M: date | Alt-S: size | Alt-N: name" \
   --expect=ctrl-o,ctrl-y \
-  < /dev/shm/file_search_launch)
+  --bind="alt-m:reload(sort -t\"$TAB\" -k2,2nr \"$DATA_FILE\")+change-prompt(Files [Date ▼] > )" \
+  --bind="alt-s:reload(sort -t\"$TAB\" -k1,1nr \"$DATA_FILE\")+change-prompt(Files [Size ▼] > )" \
+  --bind="alt-n:reload(sort -t\"$TAB\" -k3,3f \"$DATA_FILE\")+change-prompt(Files [Name ▲] > )" \
+  --bind="alt-p:reload(sort -t\"$TAB\" -k6,6 \"$DATA_FILE\")+change-prompt(Files [Path ▲] > )" \
+  --bind="ctrl-r:toggle-sort" \
+  --bind="ctrl-/:toggle-preview" \
+  --preview='if [ -d {6} ]; then ls -la --color=always {6}; else file {6}; echo ""; head -n 40 {6} 2>/dev/null; fi' \
+  --preview-window="right:50%:hidden" \
+  < "$DATA_FILE")
+
 key=$(head -1 <<< "$sel")
-file=$(tail -n +2 <<< "$sel")
-if [ -n "$file" ]; then
-  case "$key" in
-    ctrl-o)
-      if command -v nautilus >/dev/null 2>&1; then
-        nautilus --select "$file"
-      else
-        gio open "$(dirname "$file")"
-      fi
-      ;;
-    ctrl-y)
-      if command -v wl-copy >/dev/null 2>&1; then
-        printf "%s" "$file" | wl-copy
-        command -v notify-send >/dev/null 2>&1 && notify-send "Fast File Search" "Copied to clipboard: $file"
-      elif command -v xclip >/dev/null 2>&1; then
-        printf "%s" "$file" | xclip -selection clipboard
-      fi
-      ;;
-    *)
-      gio open "$file"
-      ;;
-  esac
+raw=$(tail -n +2 <<< "$sel")
+
+if [ -n "$raw" ]; then
+  IFS=$'\t' read -r _ _ _ _ _ file <<< "$raw"
+
+  if [ -n "$file" ]; then
+    case "$key" in
+      ctrl-o)
+        if command -v nautilus >/dev/null 2>&1; then
+          nautilus --select "$file" >/dev/null 2>&1 &
+        else
+          gio open "$(dirname "$file")" >/dev/null 2>&1 &
+        fi
+        disown -a 2>/dev/null || true
+        ;;
+      ctrl-y)
+        if command -v wl-copy >/dev/null 2>&1; then
+          printf "%s" "$file" | wl-copy
+          command -v notify-send >/dev/null 2>&1 && notify-send "Fast File Search" "Copied to clipboard: $file"
+        elif command -v xclip >/dev/null 2>&1; then
+          printf "%s" "$file" | xclip -selection clipboard
+        fi
+        ;;
+      *)
+        gio open "$file" >/dev/null 2>&1 &
+        disown -a 2>/dev/null || true
+        ;;
+    esac
+  fi
 fi
+
+exit 0
 "#;
 
-        if let Some((term, flag)) = find_terminal() {
-            let _ = Command::new(term)
-                .args([flag, "bash", "-c", script])
-                .spawn();
+        if let Some((term, term_args)) = find_terminal() {
+            let mut cmd = Command::new(term);
+            cmd.args(term_args);
+            cmd.args(["bash", "-c", script]);
+            let _ = cmd.spawn();
         }
     }
 }
