@@ -1,26 +1,118 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+TAB=$'\t'
+SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]}")"
+
+# ---------------------------------------------------------------------------
+# Internal Subcommand: Handle dynamic sort toggling & data reloading
+# ---------------------------------------------------------------------------
+if [[ "${1:-}" == "--sort" ]]; then
+	mode="$2"
+	data_file="$3"
+	state_file="$4"
+
+	current=""
+	[[ -f "$state_file" ]] && current=$(cat "$state_file" 2>/dev/null || true)
+
+	case "$mode" in
+	mtime)
+		if [[ "$current" == "mtime_desc" ]]; then
+			next="mtime_asc"
+		else
+			next="mtime_desc"
+		fi
+		;;
+	size)
+		if [[ "$current" == "size_desc" ]]; then
+			next="size_asc"
+		else
+			next="size_desc"
+		fi
+		;;
+	name)
+		if [[ "$current" == "name_asc" ]]; then
+			next="name_desc"
+		else
+			next="name_asc"
+		fi
+		;;
+	path)
+		if [[ "$current" == "path_asc" ]]; then
+			next="path_desc"
+		else
+			next="path_asc"
+		fi
+		;;
+	*)
+		next="mtime_desc"
+		;;
+	esac
+
+	printf "%s" "$next" >"$state_file"
+
+	case "$next" in
+	mtime_desc) sort -t"$TAB" -k2,2nr "$data_file" ;;
+	mtime_asc) sort -t"$TAB" -k2,2n "$data_file" ;;
+	size_desc) sort -t"$TAB" -k1,1nr "$data_file" ;;
+	size_asc) sort -t"$TAB" -k1,1n "$data_file" ;;
+	name_asc) sort -t"$TAB" -k3,3f "$data_file" ;;
+	name_desc) sort -t"$TAB" -k3,3fr "$data_file" ;;
+	path_asc) sort -t"$TAB" -k6,6 "$data_file" ;;
+	path_desc) sort -t"$TAB" -k6,6r "$data_file" ;;
+	esac
+	exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Internal Subcommand: Dynamic prompt generator
+# ---------------------------------------------------------------------------
+if [[ "${1:-}" == "--prompt" ]]; then
+	state_file="$2"
+	current="mtime_desc"
+	[[ -f "$state_file" ]] && current=$(cat "$state_file" 2>/dev/null || true)
+
+	case "$current" in
+	mtime_desc) printf "Files [Date ▼] > " ;;
+	mtime_asc) printf "Files [Date ▲] > " ;;
+	size_desc) printf "Files [Size ▼] > " ;;
+	size_asc) printf "Files [Size ▲] > " ;;
+	name_asc) printf "Files [Name ▲] > " ;;
+	name_desc) printf "Files [Name ▼] > " ;;
+	path_asc) printf "Files [Path ▲] > " ;;
+	path_desc) printf "Files [Path ▼] > " ;;
+	*) printf "Files > " ;;
+	esac
+	exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Main Launcher Flow
+# ---------------------------------------------------------------------------
 DATA_FILE="${1:-/dev/shm/file_search_launch.tsv}"
 
 if [[ ! -f "$DATA_FILE" ]]; then
 	exit 0
 fi
 
-TAB=$'\t'
+# Temporary state file to track active sort direction across reloads
+STATE_FILE="/dev/shm/file_search_sort_state_$$"
+printf "mtime_desc" >"$STATE_FILE"
+trap 'rm -f "$STATE_FILE"' EXIT
 
 sel=$(fzf --reverse \
+	-i \
 	--delimiter="$TAB" \
 	--with-nth="4,5,6" \
 	--nth="3,6" \
 	--tiebreak=index \
 	--prompt="Files [Date ▼] > " \
-	--header="Enter: open | ^O: dir | ^Y: copy | ^R: strict/fuzzy | Alt-M: date | Alt-S: size | Alt-N: name" \
+	--header="Enter: open | ^O: dir | ^Y: copy | Alt-(M/S/N/P): toggle sort | ^R: score/order" \
 	--expect=ctrl-o,ctrl-y \
-	--bind="alt-m:reload(sort -t\"$TAB\" -k2,2nr \"$DATA_FILE\")+change-prompt(Files [Date ▼] > )" \
-	--bind="alt-s:reload(sort -t\"$TAB\" -k1,1nr \"$DATA_FILE\")+change-prompt(Files [Size ▼] > )" \
-	--bind="alt-n:reload(sort -t\"$TAB\" -k3,3f \"$DATA_FILE\")+change-prompt(Files [Name ▲] > )" \
-	--bind="alt-p:reload(sort -t\"$TAB\" -k6,6 \"$DATA_FILE\")+change-prompt(Files [Path ▲] > )" \
+	--bind="alt-m:reload(\"$SCRIPT_PATH\" --sort mtime \"$DATA_FILE\" \"$STATE_FILE\")+transform-prompt(\"$SCRIPT_PATH\" --prompt \"$STATE_FILE\")" \
+	--bind="alt-s:reload(\"$SCRIPT_PATH\" --sort size \"$DATA_FILE\" \"$STATE_FILE\")+transform-prompt(\"$SCRIPT_PATH\" --prompt \"$STATE_FILE\")" \
+	--bind="alt-n:reload(\"$SCRIPT_PATH\" --sort name \"$DATA_FILE\" \"$STATE_FILE\")+transform-prompt(\"$SCRIPT_PATH\" --prompt \"$STATE_FILE\")" \
+	--bind="alt-p:reload(\"$SCRIPT_PATH\" --sort path \"$DATA_FILE\" \"$STATE_FILE\")+transform-prompt(\"$SCRIPT_PATH\" --prompt \"$STATE_FILE\")" \
 	--bind="ctrl-r:toggle-sort" \
 	--bind="ctrl-/:toggle-preview" \
 	--preview='if [ -d {6} ]; then ls -la --color=always {6}; else file {6}; echo ""; head -n 40 {6} 2>/dev/null; fi' \
@@ -43,7 +135,6 @@ ctrl-o)
 		dir="$(dirname "$file")"
 	fi
 
-	# Highlight file via D-Bus, fallback to opening parent directory
 	busctl --user call org.freedesktop.FileManager1 \
 		/org/freedesktop/FileManager1 \
 		org.freedesktop.FileManager1 \
