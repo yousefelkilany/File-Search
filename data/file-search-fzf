@@ -5,7 +5,7 @@ TAB=$'\t'
 SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]}")"
 
 # ---------------------------------------------------------------------------
-# Internal Subcommand: Handle dynamic sort toggling & data reloading
+# Internal Subcommand: Dynamic Sort Toggling & Reload
 # ---------------------------------------------------------------------------
 if [[ "${1:-}" == "--sort" ]]; then
 	mode="$2"
@@ -58,14 +58,14 @@ if [[ "${1:-}" == "--sort" ]]; then
 	size_asc) sort -t"$TAB" -k1,1n "$data_file" ;;
 	name_asc) sort -t"$TAB" -k3,3f "$data_file" ;;
 	name_desc) sort -t"$TAB" -k3,3fr "$data_file" ;;
-	path_asc) sort -t"$TAB" -k6,6 "$data_file" ;;
-	path_desc) sort -t"$TAB" -k6,6r "$data_file" ;;
+	path_asc) sort -t"$TAB" -k7,7 "$data_file" ;;
+	path_desc) sort -t"$TAB" -k7,7r "$data_file" ;;
 	esac
 	exit 0
 fi
 
 # ---------------------------------------------------------------------------
-# Internal Subcommand: Dynamic prompt generator
+# Internal Subcommand: Dynamic Color-Coded Prompt
 # ---------------------------------------------------------------------------
 if [[ "${1:-}" == "--prompt" ]]; then
 	state_file="$2"
@@ -73,15 +73,15 @@ if [[ "${1:-}" == "--prompt" ]]; then
 	[[ -f "$state_file" ]] && current=$(cat "$state_file" 2>/dev/null || true)
 
 	case "$current" in
-	mtime_desc) printf "Files [Date ▼] > " ;;
-	mtime_asc) printf "Files [Date ▲] > " ;;
-	size_desc) printf "Files [Size ▼] > " ;;
-	size_asc) printf "Files [Size ▲] > " ;;
-	name_asc) printf "Files [Name ▲] > " ;;
-	name_desc) printf "Files [Name ▼] > " ;;
-	path_asc) printf "Files [Path ▲] > " ;;
-	path_desc) printf "Files [Path ▼] > " ;;
-	*) printf "Files > " ;;
+	mtime_desc) printf "\033[1;38;2;137;180;250m[Date ▼]\033[0m ❯ " ;;
+	mtime_asc) printf "\033[1;38;2;137;180;250m[Date ▲]\033[0m ❯ " ;;
+	size_desc) printf "\033[1;38;2;249;226;175m[Size ▼]\033[0m ❯ " ;;
+	size_asc) printf "\033[1;38;2;249;226;175m[Size ▲]\033[0m ❯ " ;;
+	name_asc) printf "\033[1;38;2;166;227;161m[Name ▲]\033[0m ❯ " ;;
+	name_desc) printf "\033[1;38;2;166;227;161m[Name ▼]\033[0m ❯ " ;;
+	path_asc) printf "\033[1;38;2;203;166;247m[Path ▲]\033[0m ❯ " ;;
+	path_desc) printf "\033[1;38;2;203;166;247m[Path ▼]\033[0m ❯ " ;;
+	*) printf "\033[1;38;2;137;180;250m[Files]\033[0m ❯ " ;;
 	esac
 	exit 0
 fi
@@ -95,19 +95,71 @@ if [[ ! -f "$DATA_FILE" ]]; then
 	exit 0
 fi
 
-# Temporary state file to track active sort direction across reloads
 STATE_FILE="/dev/shm/file_search_sort_state_$$"
 printf "mtime_desc" >"$STATE_FILE"
 trap 'rm -f "$STATE_FILE"' EXIT
 
+HEADER=$(printf "  \033[1;38;2;137;180;250m↵\033[0m Open   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;137;180;250m^O\033[0m Nautilus   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;137;180;250m^Y\033[0m Copy Path   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;137;180;250m^/\033[0m Preview   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;137;180;250mEsc\033[0m Quit\n  \033[1;38;2;203;166;247mAlt-M\033[0m Date   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;203;166;247mAlt-S\033[0m Size   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;203;166;247mAlt-N\033[0m Name   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;203;166;247mAlt-P\033[0m Path   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;249;226;175m^R\033[0m Rank/Order")
+
+PREVIEW_SCRIPT='
+  p={7}
+  if [ -d "$p" ]; then
+    printf "\033[1;38;2;137;180;250m📁 Directory:\033[0m %s\n\n" "$p"
+    if command -v eza >/dev/null 2>&1; then
+      eza -la --icons=always --color=always "$p" 2>/dev/null | head -n 80
+    else
+      ls -lh --color=always "$p" 2>/dev/null | head -n 80
+    fi
+  else
+    mime=$(file -b --mime-type "$p" 2>/dev/null || echo "unknown")
+    printf "\033[1;38;2;137;220;235m📄 File:\033[0m %s\n" "$(basename "$p")"
+    printf "\033[38;2;108;112;134mType:\033[0m %s  \033[38;2;108;112;134m•\033[0m  \033[38;2;108;112;134mSize:\033[0m %s  \033[38;2;108;112;134m•\033[0m  \033[38;2;108;112;134mModified:\033[0m %s\n" "$mime" "{4}" "{5}"
+    printf "\033[38;2;69;71;90m────────────────────────────────────────────────────────────\033[0m\n"
+    if [[ "$mime" =~ ^image/ ]]; then
+      file -b "$p"
+    elif command -v batcat >/dev/null 2>&1; then
+      batcat --color=always --style=numbers,changes --line-range :80 "$p" 2>/dev/null || head -n 80 "$p" 2>/dev/null
+    elif command -v bat >/dev/null 2>&1; then
+      bat --color=always --style=numbers,changes --line-range :80 "$p" 2>/dev/null || head -n 80 "$p" 2>/dev/null
+    else
+      head -n 80 "$p" 2>/dev/null || true
+    fi
+  fi
+'
+
 sel=$(fzf --reverse \
 	-i \
+	--ansi \
 	--delimiter="$TAB" \
 	--with-nth="4,5,6" \
-	--nth="3,6" \
+	--nth="3,7" \
 	--tiebreak=index \
-	--prompt="Files [Date ▼] > " \
-	--header="Enter: open | ^O: dir | ^Y: copy | Alt-(M/S/N/P): toggle sort | ^R: score/order" \
+	--prompt="$(printf '\033[1;38;2;137;180;250m[Date ▼]\033[0m ❯ ')" \
+	--header="$HEADER" \
+	--header-first \
+	--border=rounded \
+	--border-label=" ╢ Fast File Search ╟ " \
+	--border-label-pos=3 \
+	--margin=1,2 \
+	--padding=0,1 \
+	--pointer="❯" \
+	--marker="✓" \
+	--color="bg:#1e1e2e,\
+bg+:#313244,\
+fg:#cdd6f4,\
+fg+:#ffffff,\
+hl:#f9e2af:bold,\
+hl+:#f9e2af:bold,\
+info:#89b4fa:bold,\
+prompt:#89b4fa:bold,\
+pointer:#f5c2e7:bold,\
+marker:#a6e3a1:bold,\
+spinner:#89dceb,\
+header:#6c7086,\
+border:#585b70,\
+label:#89b4fa:bold,\
+query:#ffffff:regular,\
+gutter:#1e1e2e" \
 	--expect=ctrl-o,ctrl-y \
 	--bind="alt-m:reload(\"$SCRIPT_PATH\" --sort mtime \"$DATA_FILE\" \"$STATE_FILE\")+transform-prompt(\"$SCRIPT_PATH\" --prompt \"$STATE_FILE\")" \
 	--bind="alt-s:reload(\"$SCRIPT_PATH\" --sort size \"$DATA_FILE\" \"$STATE_FILE\")+transform-prompt(\"$SCRIPT_PATH\" --prompt \"$STATE_FILE\")" \
@@ -115,8 +167,9 @@ sel=$(fzf --reverse \
 	--bind="alt-p:reload(\"$SCRIPT_PATH\" --sort path \"$DATA_FILE\" \"$STATE_FILE\")+transform-prompt(\"$SCRIPT_PATH\" --prompt \"$STATE_FILE\")" \
 	--bind="ctrl-r:toggle-sort" \
 	--bind="ctrl-/:toggle-preview" \
-	--preview='if [ -d {6} ]; then ls -la --color=always {6}; else file {6}; echo ""; head -n 40 {6} 2>/dev/null; fi' \
-	--preview-window="right:50%:hidden" \
+	--preview="$PREVIEW_SCRIPT" \
+	--preview-window="right:50%:rounded:hidden" \
+	--preview-label=" ╢ Inspector ╟ " \
 	<"$DATA_FILE") || exit 0
 
 key=$(head -1 <<<"$sel")
@@ -124,7 +177,7 @@ raw=$(tail -n +2 <<<"$sel")
 
 [[ -z "$raw" ]] && exit 0
 
-file=$(printf "%s" "$raw" | cut -f6-)
+file=$(printf "%s" "$raw" | cut -f7-)
 [[ -z "$file" ]] && exit 0
 
 case "$key" in
@@ -144,6 +197,7 @@ ctrl-o)
 ctrl-y)
 	if command -v wl-copy >/dev/null 2>&1; then
 		printf "%s" "$file" | wl-copy
+		# command -v notify-send >/dev/null 2>&1 && notify-send "Fast File Search" "Copied to clipboard: $file"
 	elif command -v xclip >/dev/null 2>&1; then
 		printf "%s" "$file" | xclip -selection clipboard
 	fi

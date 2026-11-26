@@ -495,7 +495,7 @@ impl FileSearchProvider {
             .filter(|t| !t.is_empty())
             .collect();
 
-        let max_export = 100_000;
+        let max_export = 50_000;
         let mut matches = Vec::with_capacity(max_export);
         {
             let index = self.index.read().unwrap();
@@ -519,12 +519,63 @@ impl FileSearchProvider {
                 let p = Path::new(&**path);
                 let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 let dt: DateTime<Local> = DateTime::from(UNIX_EPOCH + Duration::from_secs(*mtime));
-                let date_str = dt.format("%Y-%m-%d %H:%M");
-                let size_str = format!("{:>7}", format_size(*size));
+                let date_str = dt.format("%Y-%m-%d %H:%M").to_string();
 
+                // 1. Color-coded size badge
+                let size_color = if *size >= 1_073_741_824 {
+                    "\x1b[1;38;2;243;139;168m" // Pink / Red for >= 1GB
+                } else if *size >= 10_485_760 {
+                    "\x1b[38;2;250;179;135m" // Peach for >= 10MB
+                } else if *size >= 1_048_576 {
+                    "\x1b[38;2;249;226;175m" // Yellow for >= 1MB
+                } else {
+                    "\x1b[38;2;166;227;161m" // Mint Green for small files
+                };
+                let colored_size = format!("{}{:>7}\x1b[0m", size_color, format_size(*size));
+
+                // 2. Soft sky-blue timestamp
+                let colored_date = format!("\x1b[38;2;137;180;250m{}\x1b[0m", date_str);
+
+                // 3. Dimmed directory path + color-coded bold filename
+                let (dir_part, name_part) = match path.rfind('/') {
+                    Some(idx) => (&path[..=idx], &path[idx + 1..]),
+                    None => ("", path.as_str()),
+                };
+
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let name_color = if p.is_dir() {
+                    "\x1b[1;38;2;137;220;235m" // Cyan bold for dirs
+                } else {
+                    match ext.as_str() {
+                        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => {
+                            "\x1b[1;38;2;245;194;231m"
+                        } // Flamingo Pink
+                        "mp4" | "mkv" | "webm" | "avi" | "mov" | "mp3" | "flac" | "wav" => {
+                            "\x1b[1;38;2;203;166;247m"
+                        } // Mauve
+                        "pdf" | "doc" | "docx" | "epub" => "\x1b[1;38;2;250;179;135m", // Peach
+                        "zip" | "tar" | "gz" | "xz" | "zst" | "7z" => "\x1b[1;38;2;235;160;172m", // Coral Red
+                        "rs" | "py" | "sh" | "c" | "cpp" | "js" | "ts" | "toml" | "json" => {
+                            "\x1b[1;38;2;166;227;161m"
+                        } // Mint Green
+                        _ => "\x1b[1;38;2;205;214;244m", // Crisp Off-White
+                    }
+                };
+
+                let colored_path = format!(
+                    "\x1b[38;2;108;112;134m{}\x1b[0m{}{}\x1b[0m",
+                    dir_part, name_color, name_part
+                );
+
+                // TSV Columns:
+                // $1: raw_size | $2: raw_mtime | $3: raw_fname | $4: colored_size | $5: colored_date | $6: colored_path | $7: raw_path
                 let _ = writeln!(
                     w,
-                    "{size}\t{mtime}\t{fname}\t{size_str}\t{date_str}\t{path}"
+                    "{size}\t{mtime}\t{fname}\t{colored_size}\t{colored_date}\t{colored_path}\t{path}"
                 );
             }
             let _ = w.flush();
@@ -595,7 +646,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     malloc_trim(0);
                 }
             }
-            tokio::time::sleep(Duration::from_secs(300)).await;
+            tokio::time::sleep(Duration::from_secs(1800)).await;
         }
     });
 
