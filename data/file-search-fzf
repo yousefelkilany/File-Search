@@ -144,7 +144,6 @@ ctrl-o)
 ctrl-y)
 	if command -v wl-copy >/dev/null 2>&1; then
 		printf "%s" "$file" | wl-copy
-		command -v notify-send >/dev/null 2>&1 && notify-send "Fast File Search" "Copied to clipboard: $file"
 	elif command -v xclip >/dev/null 2>&1; then
 		printf "%s" "$file" | xclip -selection clipboard
 	fi

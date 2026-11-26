@@ -16,10 +16,32 @@ use zbus::{OwnedVariant, Variant};
 const MAX_RESULTS: usize = 100;
 const NO_RESULTS_ID: &str = "__NO_RESULTS__";
 
+// Hook to glibc's memory trimmer to return freed pages to Linux OS
+extern "C" {
+    fn malloc_trim(pad: usize) -> i32;
+}
+
+#[derive(Clone, Copy)]
 struct FileEntry {
-    path: Box<str>,
-    mtime: u64,
     size: u64,
+    mtime: u32,
+    path_offset: u32,
+    path_len: u16,
+}
+
+#[derive(Default)]
+struct FileIndex {
+    entries: Vec<FileEntry>,
+    paths: String,
+}
+
+impl FileIndex {
+    #[inline]
+    fn get_path(&self, entry: &FileEntry) -> &str {
+        let start = entry.path_offset as usize;
+        let end = start + entry.path_len as usize;
+        &self.paths[start..end]
+    }
 }
 
 struct TermSpec {
@@ -30,17 +52,14 @@ struct TermSpec {
 fn find_terminal() -> Option<(&'static str, &'static [&'static str])> {
     let path = std::env::var_os("PATH")?;
     let candidates = [
-        // Ptyxis (GNOME 48 default on Debian 13) - launches in a spacious maximized window
         TermSpec {
             cmd: "ptyxis",
             args: &["--new-window", "--maximize", "--"],
         },
-        // GNOME Terminal - opens comfortable 140 columns x 38 rows (or use "--maximize")
         TermSpec {
             cmd: "gnome-terminal",
             args: &["--geometry=140x38", "--"],
         },
-        // Alacritty (explicit columns and lines)
         TermSpec {
             cmd: "alacritty",
             args: &[
@@ -51,7 +70,6 @@ fn find_terminal() -> Option<(&'static str, &'static [&'static str])> {
                 "-e",
             ],
         },
-        // Kitty (explicit initial width and height in px)
         TermSpec {
             cmd: "kitty",
             args: &[
@@ -62,17 +80,14 @@ fn find_terminal() -> Option<(&'static str, &'static [&'static str])> {
                 "--",
             ],
         },
-        // Foot
         TermSpec {
             cmd: "foot",
             args: &["-w", "1350x850", "--"],
         },
-        // GNOME Console (kgx)
         TermSpec {
             cmd: "kgx",
             args: &["--"],
         },
-        // Generic fallback
         TermSpec {
             cmd: "x-terminal-emulator",
             args: &["-geometry", "140x38", "-e"],
@@ -158,14 +173,40 @@ fn guess_gicon(path: &str) -> &'static str {
     }
 }
 
-fn build_index() -> Vec<FileEntry> {
+struct WorkerCollector {
+    items: Vec<(u64, u32, u16)>, // size, mtime, path_len
+    paths: String,
+}
+
+struct ThreadWorker<'a> {
+    collector: WorkerCollector,
+    target: &'a Mutex<Vec<WorkerCollector>>,
+}
+
+impl<'a> Drop for ThreadWorker<'a> {
+    fn drop(&mut self) {
+        let mut empty = WorkerCollector {
+            items: Vec::new(),
+            paths: String::new(),
+        };
+        std::mem::swap(&mut self.collector, &mut empty);
+        self.target.lock().unwrap().push(empty);
+    }
+}
+
+fn build_index() -> FileIndex {
     let start = Instant::now();
     let mut builder = WalkBuilder::new("/");
 
     if let Ok(home) = std::env::var("HOME") {
-        let ignore_file_path = PathBuf::from(format!("{}/.config/fd/ignore", home));
+        let ignore_file_path = PathBuf::from(format!("{}/.config/fast-file-search/ignore", home));
         if ignore_file_path.exists() {
             builder.add_ignore(ignore_file_path);
+        } else {
+            let fd_ignore = PathBuf::from(format!("{}/.config/fd/ignore", home));
+            if fd_ignore.exists() {
+                builder.add_ignore(fd_ignore);
+            }
         }
     }
 
@@ -176,12 +217,17 @@ fn build_index() -> Vec<FileEntry> {
         )
     });
 
-    let collected: Mutex<Vec<FileEntry>> = Mutex::new(Vec::with_capacity(100_000));
+    let collected: Mutex<Vec<WorkerCollector>> = Mutex::new(Vec::new());
     let walker = builder.build_parallel();
 
     walker.run(|| {
-        let collected = &collected;
-        let mut local_entries = Vec::with_capacity(1024);
+        let mut worker = ThreadWorker {
+            collector: WorkerCollector {
+                items: Vec::with_capacity(16384),
+                paths: String::with_capacity(1024 * 1024),
+            },
+            target: &collected,
+        };
 
         Box::new(move |result| {
             let entry = match result {
@@ -197,31 +243,59 @@ fn build_index() -> Vec<FileEntry> {
                 .modified()
                 .unwrap_or(UNIX_EPOCH)
                 .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
+                .map(|d| d.as_secs() as u32)
                 .unwrap_or(0);
 
-            local_entries.push(FileEntry {
-                path: entry.path().to_string_lossy().into_owned().into_boxed_str(),
-                mtime,
-                size: meta.len(),
-            });
+            let path_str = entry.path().to_string_lossy();
+            let len = path_str.len().min(u16::MAX as usize) as u16;
 
-            if local_entries.len() >= 1024 {
-                collected.lock().unwrap().append(&mut local_entries);
-            }
+            worker.collector.items.push((meta.len(), mtime, len));
+            worker.collector.paths.push_str(&path_str);
+
             ignore::WalkState::Continue
         })
     });
 
-    let mut entries = collected.into_inner().unwrap();
-    entries.sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime));
+    let batches = collected.into_inner().unwrap();
+    let total_entries: usize = batches.iter().map(|b| b.items.len()).sum();
+    let total_path_bytes: usize = batches.iter().map(|b| b.paths.len()).sum();
 
-    eprintln!("Indexed {} entries in {:?}", entries.len(), start.elapsed());
-    entries
+    let mut final_paths = String::with_capacity(total_path_bytes);
+    let mut final_entries = Vec::with_capacity(total_entries);
+
+    for batch in batches {
+        let base_offset = final_paths.len() as u32;
+        final_paths.push_str(&batch.paths);
+
+        let mut current_offset = base_offset;
+        for (size, mtime, len) in batch.items {
+            final_entries.push(FileEntry {
+                size,
+                mtime,
+                path_offset: current_offset,
+                path_len: len,
+            });
+            current_offset += len as u32;
+        }
+    }
+
+    final_entries.par_sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime));
+
+    eprintln!(
+        "Indexed {} entries ({} MB strings) in {:?}",
+        final_entries.len(),
+        final_paths.len() / (1024 * 1024),
+        start.elapsed()
+    );
+
+    FileIndex {
+        entries: final_entries,
+        paths: final_paths,
+    }
 }
 
 struct FileSearchProvider {
-    index: Arc<RwLock<Vec<FileEntry>>>,
+    index: Arc<RwLock<FileIndex>>,
     recent_meta: Mutex<HashMap<String, (u64, u64)>>,
     home: String,
 }
@@ -240,7 +314,7 @@ impl FileSearchProvider {
             return Vec::new();
         }
 
-        let entries = self.index.read().unwrap();
+        let index = self.index.read().unwrap();
         let home = &self.home;
         let first_term = clean_terms[0];
 
@@ -252,11 +326,12 @@ impl FileSearchProvider {
             b3: Vec<usize>,
         }
 
-        let buckets = entries
+        let buckets = index
+            .entries
             .par_iter()
             .enumerate()
             .fold(Buckets::default, |mut acc, (idx, entry)| {
-                let path = &*entry.path;
+                let path = index.get_path(entry);
                 let name = path.rsplit('/').next().unwrap_or(path);
 
                 if clean_terms.iter().all(|t| contains_ignore_case(name, t)) {
@@ -317,9 +392,9 @@ impl FileSearchProvider {
         cache.clear();
         let mut ids = Vec::with_capacity(picked.len());
         for idx in picked {
-            let e = &entries[idx];
-            let path = e.path.to_string();
-            cache.insert(path.clone(), (e.mtime, e.size));
+            let e = &index.entries[idx];
+            let path = index.get_path(e).to_string();
+            cache.insert(path.clone(), (e.mtime as u64, e.size));
             ids.push(path);
         }
         ids
@@ -423,12 +498,13 @@ impl FileSearchProvider {
         let max_export = 100_000;
         let mut matches = Vec::with_capacity(max_export);
         {
-            let entries = self.index.read().unwrap();
-            for e in entries.iter() {
+            let index = self.index.read().unwrap();
+            for e in index.entries.iter() {
+                let path = index.get_path(e);
                 if clean_terms.is_empty()
-                    || clean_terms.iter().all(|t| contains_ignore_case(&e.path, t))
+                    || clean_terms.iter().all(|t| contains_ignore_case(path, t))
                 {
-                    matches.push((e.size, e.mtime, e.path.clone()));
+                    matches.push((e.size, e.mtime as u64, path.to_string()));
                     if matches.len() >= max_export {
                         break;
                     }
@@ -454,7 +530,6 @@ impl FileSearchProvider {
             let _ = w.flush();
         }
 
-        // Clean, direct invocation of the UI companion script
         if let Some((term, term_args)) = find_terminal() {
             let mut cmd = Command::new(term);
             cmd.args(term_args);
@@ -466,7 +541,6 @@ impl FileSearchProvider {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // If launched via desktop shortcut or terminal with --launch, trigger LaunchSearch via D-Bus
     if std::env::args().any(|a| a == "--launch") {
         let conn = Connection::session().await?;
         let empty: Vec<String> = Vec::new();
@@ -482,7 +556,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let index = Arc::new(RwLock::new(Vec::new()));
+    let index = Arc::new(RwLock::new(FileIndex::default()));
 
     let conn = Connection::session().await?;
     conn.object_server()
@@ -512,9 +586,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(async move {
         loop {
             if let Ok(new_data) = tokio::task::spawn_blocking(build_index).await {
-                let mut guard = refresh_index.write().unwrap();
-                *guard = Vec::new();
-                *guard = new_data;
+                {
+                    let mut guard = refresh_index.write().unwrap();
+                    *guard = new_data;
+                }
+                // Force glibc to return unused arena memory back to the OS
+                unsafe {
+                    malloc_trim(0);
+                }
             }
             tokio::time::sleep(Duration::from_secs(300)).await;
         }
