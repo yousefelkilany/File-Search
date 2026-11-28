@@ -7,7 +7,7 @@ edition = "2021"
 chrono = "0.4"
 ignore = "0.4"
 rayon = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 zbus = "6"
 zstd = "0.13"
 notify = "8"

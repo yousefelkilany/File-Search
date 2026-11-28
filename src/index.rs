@@ -1,0 +1,842 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use ignore::WalkBuilder;
+use rayon::prelude::*;
+
+use crate::format::{pack_size, unpack_size};
+use crate::watcher::{is_junk_dir_name, LiveDelta};
+
+pub const MAX_RESULTS: usize = 100;
+const MAX_UNIQUE_DIRS: usize = 0x007F_FFFF; // 23 bits (8,388,607)
+
+pub const NAME_CHUNK_BITS: u32 = 22; // 4 MiB per chunk
+pub const NAME_CHUNK_SIZE: usize = 1 << NAME_CHUNK_BITS;
+pub const NAME_CHUNK_MASK: u32 = (NAME_CHUNK_SIZE as u32) - 1;
+const ENTRY_CHUNK_CAP: usize = 65_536; // 1 MiB per chunk
+
+#[derive(Clone, Copy)]
+pub struct FileEntry {
+    pub size_packed: u32,
+    pub mtime: u32,
+    pub name_offset: u32, // bits 22..32: chunk_idx | bits 0..22: offset in chunk
+    // bits 0..23: dir_idx | bit 23: is_dir | bits 24..32: name_len (0..=255)
+    pub meta_bits: u32,
+}
+
+impl FileEntry {
+    #[inline]
+    pub fn new_packed(
+        size_packed: u32,
+        mtime: u32,
+        dir_idx: u32,
+        name_offset: u32,
+        name_len: u8,
+        is_dir: bool,
+    ) -> Self {
+        let meta_bits =
+            (dir_idx & 0x007F_FFFF) | ((is_dir as u32) << 23) | ((name_len as u32) << 24);
+        Self {
+            size_packed,
+            mtime,
+            name_offset,
+            meta_bits,
+        }
+    }
+
+    #[inline]
+    pub fn dir_idx(&self) -> usize {
+        (self.meta_bits & 0x007F_FFFF) as usize
+    }
+
+    #[inline]
+    pub fn is_dir(&self) -> bool {
+        (self.meta_bits & 0x0080_0000) != 0
+    }
+
+    #[inline]
+    pub fn name_len(&self) -> usize {
+        ((self.meta_bits >> 24) & 0xFF) as usize
+    }
+
+    #[inline]
+    pub fn size(&self) -> u64 {
+        unpack_size(self.size_packed)
+    }
+}
+
+#[derive(Default)]
+pub struct FileIndex {
+    pub entries: Vec<FileEntry>,
+    pub name_chunks: Vec<String>,
+    pub dirs_buf: String,
+    pub dir_offsets: Vec<u32>, // length = num_dirs + 1
+    pub last_indexed_ts: u64,
+    pub last_scan_ms: u64,
+}
+
+impl FileIndex {
+    #[inline]
+    pub fn get_name(&self, entry: &FileEntry) -> &str {
+        let chunk_idx = (entry.name_offset >> NAME_CHUNK_BITS) as usize;
+        let start = (entry.name_offset & NAME_CHUNK_MASK) as usize;
+        let end = start + entry.name_len();
+        &self.name_chunks[chunk_idx][start..end]
+    }
+
+    #[inline]
+    pub fn get_dir(&self, entry: &FileEntry) -> &str {
+        let idx = entry.dir_idx();
+        let start = self.dir_offsets[idx] as usize;
+        let end = self.dir_offsets[idx + 1] as usize;
+        &self.dirs_buf[start..end]
+    }
+
+    #[inline]
+    pub fn get_full_path(&self, entry: &FileEntry) -> String {
+        let dir = self.get_dir(entry);
+        let name = self.get_name(entry);
+        let mut s = String::with_capacity(dir.len() + 1 + name.len());
+        s.push_str(dir);
+        s.push('/');
+        s.push_str(name);
+        s
+    }
+
+    #[inline]
+    pub fn unique_dirs_count(&self) -> usize {
+        self.dir_offsets.len().saturating_sub(1)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub path: String,
+    pub size: u64,
+    pub mtime: u64,
+    pub is_dir: bool,
+}
+
+#[inline]
+pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+#[inline]
+pub fn entry_matches_path(dir: &str, name: &str, terms: &[&str], scratch: &mut String) -> bool {
+    if terms.iter().all(|t| !t.contains('/')) {
+        return terms
+            .iter()
+            .all(|t| contains_ignore_case(name, t) || contains_ignore_case(dir, t));
+    }
+
+    scratch.clear();
+    scratch.reserve(dir.len() + 1 + name.len());
+    scratch.push_str(dir);
+    scratch.push('/');
+    scratch.push_str(name);
+    terms.iter().all(|t| contains_ignore_case(scratch, t))
+}
+
+pub fn search_top_matches(
+    index: &FileIndex,
+    delta: &LiveDelta,
+    terms: &[&str],
+    home: &str,
+    home_slash: &str,
+    limit: usize,
+) -> Vec<SearchHit> {
+    if terms.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+
+    let first_term = terms[0];
+    let has_delta = !delta.is_empty();
+
+    // 1. Collect matching entries from LiveDelta into the 4 priority buckets
+    let mut d_buckets: [Vec<(u32, &str, u64, bool)>; 4] = Default::default();
+    if has_delta {
+        let mut scratch = String::new();
+        for (path, entry) in &delta.added {
+            let Some(slash_idx) = path.rfind('/') else {
+                continue;
+            };
+            let dir = &path[..slash_idx];
+            let name = &path[slash_idx + 1..];
+
+            if terms.iter().all(|t| contains_ignore_case(name, t)) {
+                if name.len() >= first_term.len()
+                    && name.as_bytes()[..first_term.len()]
+                        .eq_ignore_ascii_case(first_term.as_bytes())
+                {
+                    d_buckets[0].push((entry.mtime, path.as_str(), entry.size, entry.is_dir));
+                } else if !home.is_empty() && (dir == home || dir.starts_with(home_slash)) {
+                    d_buckets[1].push((entry.mtime, path.as_str(), entry.size, entry.is_dir));
+                } else {
+                    d_buckets[2].push((entry.mtime, path.as_str(), entry.size, entry.is_dir));
+                }
+            } else if entry_matches_path(dir, name, terms, &mut scratch) {
+                d_buckets[3].push((entry.mtime, path.as_str(), entry.size, entry.is_dir));
+            }
+        }
+        for b in &mut d_buckets {
+            b.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            b.truncate(limit);
+        }
+    }
+
+    // 2. Collect matching indices from base FileIndex in parallel
+    #[derive(Default)]
+    struct Buckets {
+        b0: Vec<usize>,
+        b1: Vec<usize>,
+        b2: Vec<usize>,
+        b3: Vec<usize>,
+        scratch: String,
+    }
+
+    let buckets = index
+        .entries
+        .par_iter()
+        .enumerate()
+        .fold(Buckets::default, |mut acc, (idx, entry)| {
+            let name = index.get_name(entry);
+            let dir = index.get_dir(entry);
+
+            let mut matched_bucket: Option<usize> = None;
+            if terms.iter().all(|t| contains_ignore_case(name, t)) {
+                if name.len() >= first_term.len()
+                    && name.as_bytes()[..first_term.len()]
+                        .eq_ignore_ascii_case(first_term.as_bytes())
+                {
+                    if acc.b0.len() < limit {
+                        matched_bucket = Some(0);
+                    }
+                } else if !home.is_empty() && (dir == home || dir.starts_with(home_slash)) {
+                    if acc.b1.len() < limit {
+                        matched_bucket = Some(1);
+                    }
+                } else if acc.b2.len() < limit {
+                    matched_bucket = Some(2);
+                }
+            } else if acc.b3.len() < limit && entry_matches_path(dir, name, terms, &mut acc.scratch)
+            {
+                matched_bucket = Some(3);
+            }
+
+            if let Some(b) = matched_bucket {
+                if has_delta {
+                    acc.scratch.clear();
+                    acc.scratch.reserve(dir.len() + 1 + name.len());
+                    acc.scratch.push_str(dir);
+                    acc.scratch.push('/');
+                    acc.scratch.push_str(name);
+                    if delta.is_shadowed_or_removed(&acc.scratch) {
+                        return acc;
+                    }
+                }
+                match b {
+                    0 => acc.b0.push(idx),
+                    1 => acc.b1.push(idx),
+                    2 => acc.b2.push(idx),
+                    _ => acc.b3.push(idx),
+                }
+            }
+            acc
+        })
+        .reduce(Buckets::default, |mut a, b| {
+            for (dst, src) in [
+                (&mut a.b0, b.b0),
+                (&mut a.b1, b.b1),
+                (&mut a.b2, b.b2),
+                (&mut a.b3, b.b3),
+            ] {
+                if dst.len() < limit {
+                    let take = (limit - dst.len()).min(src.len());
+                    dst.extend_from_slice(&src[..take]);
+                }
+            }
+            a
+        });
+
+    let base_buckets = [buckets.b0, buckets.b1, buckets.b2, buckets.b3];
+    let mut results = Vec::with_capacity(limit);
+
+    // 3. Merge LiveDelta and FileIndex by mtime descending within each priority bucket
+    for b in 0..4 {
+        if results.len() >= limit {
+            break;
+        }
+        let remaining = limit - results.len();
+        let mut merged = Vec::with_capacity(d_buckets[b].len() + base_buckets[b].len());
+
+        for &(mtime, path, size, is_dir) in &d_buckets[b] {
+            merged.push(SearchHit {
+                path: path.to_string(),
+                size,
+                mtime: mtime as u64,
+                is_dir,
+            });
+        }
+        for &idx in &base_buckets[b] {
+            let e = &index.entries[idx];
+            merged.push(SearchHit {
+                path: index.get_full_path(e),
+                size: e.size(),
+                mtime: e.mtime as u64,
+                is_dir: e.is_dir(),
+            });
+        }
+
+        merged.sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime));
+        merged.truncate(remaining);
+        results.extend(merged);
+    }
+
+    results
+}
+
+struct FlatDirTable {
+    slots: Vec<u32>, // stores dir_id + 1 (0 = empty)
+    mask: usize,
+}
+
+impl FlatDirTable {
+    fn new(initial_pow2: usize) -> Self {
+        let cap = initial_pow2.next_power_of_two().max(1024);
+        Self {
+            slots: vec![0; cap],
+            mask: cap - 1,
+        }
+    }
+
+    #[inline]
+    fn hash_bytes(bytes: &[u8]) -> usize {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        (h ^ (h >> 32)) as usize
+    }
+
+    fn grow(&mut self, dirs_buf: &str, dir_offsets: &[u32]) {
+        let new_cap = self.slots.len() * 2;
+        let new_mask = new_cap - 1;
+        let mut new_slots = vec![0u32; new_cap];
+
+        for &val in &self.slots {
+            if val != 0 {
+                let id = (val - 1) as usize;
+                let s = &dirs_buf[dir_offsets[id] as usize..dir_offsets[id + 1] as usize];
+                let mut pos = Self::hash_bytes(s.as_bytes()) & new_mask;
+                while new_slots[pos] != 0 {
+                    pos = (pos + 1) & new_mask;
+                }
+                new_slots[pos] = val;
+            }
+        }
+        self.slots = new_slots;
+        self.mask = new_mask;
+    }
+
+    fn get_or_insert(
+        &mut self,
+        dir: &str,
+        dirs_buf: &mut String,
+        dir_offsets: &mut Vec<u32>,
+    ) -> u32 {
+        let num_dirs = dir_offsets.len().saturating_sub(1);
+        if (num_dirs + 1) * 10 >= self.slots.len() * 6 {
+            self.grow(dirs_buf, dir_offsets);
+        }
+
+        let mut pos = Self::hash_bytes(dir.as_bytes()) & self.mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot == 0 {
+                if num_dirs >= MAX_UNIQUE_DIRS {
+                    return u32::MAX;
+                }
+                let id = num_dirs as u32;
+                dirs_buf.push_str(dir);
+                dir_offsets.push(dirs_buf.len() as u32);
+                self.slots[pos] = id + 1;
+                return id;
+            }
+            let id = (slot - 1) as usize;
+            let existing = &dirs_buf[dir_offsets[id] as usize..dir_offsets[id + 1] as usize];
+            if existing == dir {
+                return id as u32;
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+}
+
+struct IndexAccumulator {
+    entry_chunks: Vec<Vec<FileEntry>>,
+    name_chunks: Vec<String>,
+    dirs_buf: String,
+    dir_offsets: Vec<u32>,
+    dir_table: FlatDirTable,
+    local_to_global: Vec<u32>,
+}
+
+impl IndexAccumulator {
+    fn new() -> Self {
+        let mut dir_offsets = Vec::with_capacity(262_144);
+        dir_offsets.push(0);
+        Self {
+            entry_chunks: Vec::new(),
+            name_chunks: Vec::new(),
+            dirs_buf: String::with_capacity(16 * 1024 * 1024),
+            dir_offsets,
+            dir_table: FlatDirTable::new(524_288),
+            local_to_global: Vec::new(),
+        }
+    }
+
+    fn ingest(&mut self, items: &[WorkerItem], names: &str, local_dirs: &[String]) {
+        self.local_to_global.clear();
+        self.local_to_global.reserve(local_dirs.len());
+        for d in local_dirs {
+            let gid = self
+                .dir_table
+                .get_or_insert(d, &mut self.dirs_buf, &mut self.dir_offsets);
+            self.local_to_global.push(gid);
+        }
+
+        let mut name_pos = 0usize;
+        for item in items {
+            let nlen = item.name_len as usize;
+            let name_slice = &names[name_pos..name_pos + nlen];
+            name_pos += nlen;
+
+            let gid = self.local_to_global[item.local_dir_idx as usize];
+            if gid == u32::MAX {
+                continue;
+            }
+
+            if self
+                .name_chunks
+                .last()
+                .map_or(true, |c| c.len() + nlen > NAME_CHUNK_SIZE)
+            {
+                self.name_chunks
+                    .push(String::with_capacity(NAME_CHUNK_SIZE));
+            }
+            let chunk_idx = (self.name_chunks.len() - 1) as u32;
+            let chunk = self.name_chunks.last_mut().unwrap();
+            let in_chunk = chunk.len() as u32;
+            chunk.push_str(name_slice);
+            let name_offset = (chunk_idx << NAME_CHUNK_BITS) | in_chunk;
+
+            if self
+                .entry_chunks
+                .last()
+                .map_or(true, |c| c.len() >= ENTRY_CHUNK_CAP)
+            {
+                self.entry_chunks.push(Vec::with_capacity(ENTRY_CHUNK_CAP));
+            }
+            self.entry_chunks
+                .last_mut()
+                .unwrap()
+                .push(FileEntry::new_packed(
+                    item.size_packed,
+                    item.mtime,
+                    gid,
+                    name_offset,
+                    item.name_len,
+                    item.is_dir,
+                ));
+        }
+    }
+}
+
+struct WorkerItem {
+    size_packed: u32,
+    mtime: u32,
+    local_dir_idx: u32,
+    name_len: u8,
+    is_dir: bool,
+}
+
+#[derive(Default)]
+struct WorkerCollector {
+    items: Vec<WorkerItem>,
+    names: String,
+    local_dirs: Vec<String>,
+    dir_map: HashMap<String, u32>,
+    last_dir: String,
+    last_dir_idx: u32,
+}
+
+impl WorkerCollector {
+    fn flush(&mut self, acc: &Mutex<IndexAccumulator>) {
+        if self.items.is_empty() {
+            return;
+        }
+        {
+            let mut guard = acc.lock().unwrap();
+            guard.ingest(&self.items, &self.names, &self.local_dirs);
+        }
+        self.items.clear();
+        self.names.clear();
+        self.local_dirs.clear();
+        self.dir_map.clear();
+        self.last_dir.clear();
+        self.last_dir_idx = 0;
+    }
+}
+
+struct ThreadWorker<'a> {
+    collector: WorkerCollector,
+    target: &'a Mutex<IndexAccumulator>,
+}
+
+impl<'a> Drop for ThreadWorker<'a> {
+    fn drop(&mut self) {
+        self.collector.flush(self.target);
+    }
+}
+
+pub fn build_index() -> FileIndex {
+    let start = Instant::now();
+    let mut builder = WalkBuilder::new("/");
+
+    if let Ok(home) = std::env::var("HOME") {
+        let ignore_file_path = PathBuf::from(format!("{}/.config/fast-file-search/ignore", home));
+        if ignore_file_path.exists() {
+            builder.add_ignore(ignore_file_path);
+        }
+        let fd_ignore = PathBuf::from(format!("{}/.config/fd/ignore", home));
+        if fd_ignore.exists() {
+            builder.add_ignore(fd_ignore);
+        }
+    }
+
+    builder.hidden(false).ignore(true).filter_entry(|entry| {
+        if let Some(name) = entry.file_name().to_str() {
+            if is_junk_dir_name(name) {
+                return false;
+            }
+        }
+        !matches!(
+            entry.path().to_str(),
+            Some("/proc" | "/sys" | "/dev" | "/run" | "/tmp")
+        )
+    });
+
+    let accumulator = Mutex::new(IndexAccumulator::new());
+    let walker = builder.build_parallel();
+
+    walker.run(|| {
+        let mut worker = ThreadWorker {
+            collector: WorkerCollector {
+                items: Vec::with_capacity(16_384),
+                names: String::with_capacity(512 * 1024),
+                local_dirs: Vec::with_capacity(2048),
+                dir_map: HashMap::with_capacity(2048),
+                last_dir: String::new(),
+                last_dir_idx: 0,
+            },
+            target: &accumulator,
+        };
+
+        Box::new(move |result| {
+            let entry = match result {
+                Ok(e) => e,
+                Err(_) => return ignore::WalkState::Continue,
+            };
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => return ignore::WalkState::Continue,
+            };
+
+            let path_str = entry.path().to_string_lossy();
+            let Some(slash_idx) = path_str.rfind('/') else {
+                return ignore::WalkState::Continue;
+            };
+            let dir_str = &path_str[..slash_idx];
+            let name_str = &path_str[slash_idx + 1..];
+
+            if name_str.is_empty() || name_str.len() > u8::MAX as usize {
+                return ignore::WalkState::Continue;
+            }
+
+            let mtime = meta
+                .modified()
+                .unwrap_or(UNIX_EPOCH)
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
+                .unwrap_or(0);
+
+            let c = &mut worker.collector;
+            let local_dir_idx = if !c.local_dirs.is_empty() && dir_str == c.last_dir {
+                c.last_dir_idx
+            } else if let Some(&idx) = c.dir_map.get(dir_str) {
+                c.last_dir.clear();
+                c.last_dir.push_str(dir_str);
+                c.last_dir_idx = idx;
+                idx
+            } else {
+                let idx = c.local_dirs.len() as u32;
+                let owned = dir_str.to_string();
+                c.local_dirs.push(owned.clone());
+                c.dir_map.insert(owned.clone(), idx);
+                c.last_dir = owned;
+                c.last_dir_idx = idx;
+                idx
+            };
+
+            c.items.push(WorkerItem {
+                size_packed: pack_size(meta.len()),
+                mtime,
+                local_dir_idx,
+                name_len: name_str.len() as u8,
+                is_dir: meta.is_dir(),
+            });
+            c.names.push_str(name_str);
+
+            if c.items.len() >= 16_384 || c.names.len() >= 512 * 1024 {
+                c.flush(worker.target);
+            }
+
+            ignore::WalkState::Continue
+        })
+    });
+
+    let mut acc = accumulator.into_inner().unwrap();
+    drop(acc.dir_table);
+    drop(acc.local_to_global);
+
+    if let Some(last) = acc.name_chunks.last_mut() {
+        last.shrink_to_fit();
+    }
+    acc.name_chunks.shrink_to_fit();
+    acc.dirs_buf.shrink_to_fit();
+    acc.dir_offsets.shrink_to_fit();
+
+    let total_entries: usize = acc.entry_chunks.iter().map(|c| c.len()).sum();
+    let mut final_entries = Vec::with_capacity(total_entries);
+    for chunk in acc.entry_chunks {
+        final_entries.extend_from_slice(&chunk);
+    }
+
+    final_entries.par_sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime));
+
+    let elapsed = start.elapsed();
+    let name_bytes: usize = acc.name_chunks.iter().map(|c| c.len()).sum();
+    eprintln!(
+        "Indexed {} entries ({} unique dirs, {} MB names + {} MB dirs) in {:?}",
+        final_entries.len(),
+        acc.dir_offsets.len().saturating_sub(1),
+        name_bytes / (1024 * 1024),
+        acc.dirs_buf.len() / (1024 * 1024),
+        elapsed
+    );
+
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    FileIndex {
+        entries: final_entries,
+        name_chunks: acc.name_chunks,
+        dirs_buf: acc.dirs_buf,
+        dir_offsets: acc.dir_offsets,
+        last_indexed_ts: now_ts,
+        last_scan_ms: elapsed.as_millis() as u64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_index(rows: &[(&str, &str, u32, u64, bool)]) -> FileIndex {
+        let mut acc = IndexAccumulator::new();
+        for &(dir, name, mtime, size, is_dir) in rows {
+            let item = WorkerItem {
+                size_packed: pack_size(size),
+                mtime,
+                local_dir_idx: 0,
+                name_len: name.len() as u8,
+                is_dir,
+            };
+            acc.ingest(&[item], name, &[dir.to_string()]);
+        }
+        let mut entries: Vec<FileEntry> = acc.entry_chunks.into_iter().flatten().collect();
+        entries.sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime));
+        FileIndex {
+            entries,
+            name_chunks: acc.name_chunks,
+            dirs_buf: acc.dirs_buf,
+            dir_offsets: acc.dir_offsets,
+            last_indexed_ts: 0,
+            last_scan_ms: 0,
+        }
+    }
+
+    #[test]
+    fn search_merges_delta_and_base_by_mtime_and_respects_removed_dirs() {
+        let idx = make_test_index(&[
+            ("/home/u/docs", "report_new.txt", 300, 10, false),
+            ("/home/u/old_dir", "report_ghost.txt", 400, 10, false),
+            ("/etc", "report_sys.txt", 500, 10, false),
+        ]);
+        let mut delta = LiveDelta::default();
+        // LiveDelta entry with older mtime should sort AFTER newer FileIndex entry in same bucket
+        delta.record_upsert("/home/u/docs/report_old.txt".into(), 20, 100, false);
+        delta.record_remove("/home/u/old_dir".into(), true);
+
+        let hits = search_top_matches(
+            &idx,
+            &delta,
+            &["report"],
+            "/home/u",
+            "/home/u/",
+            MAX_RESULTS,
+        );
+        let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/etc/report_sys.txt",
+                "/home/u/docs/report_new.txt",
+                "/home/u/docs/report_old.txt",
+            ]
+        );
+    }
+
+    #[test]
+    fn search_prioritizes_prefix_then_home_then_other_then_path() {
+        let idx = make_test_index(&[
+            ("/opt/notes", "readme.md", 900, 10, false),
+            ("/var", "my_note.txt", 800, 10, false),
+            ("/home/u", "my_note_home.txt", 700, 10, false),
+            ("/home/u", "notes_prefix.txt", 600, 10, false),
+        ]);
+        let delta = LiveDelta::default();
+        let hits = search_top_matches(&idx, &delta, &["note"], "/home/u", "/home/u/", 10);
+        let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/home/u/notes_prefix.txt", // b0: name starts with "note"
+                "/home/u/my_note_home.txt", // b1: name contains "note" in $HOME
+                "/var/my_note.txt",         // b2: name contains "note" outside $HOME
+                "/opt/notes/readme.md",     // b3: dir+name path match
+            ]
+        );
+    }
+
+    #[test]
+    fn slash_and_multi_term_queries_work_case_insensitively() {
+        let idx = make_test_index(&[
+            ("/home/u/Docs", "Q4_Report.pdf", 500, 10, false),
+            ("/home/u/Other", "Q4_Report.pdf", 600, 10, false),
+        ]);
+        let delta = LiveDelta::default();
+
+        let hits = search_top_matches(&idx, &delta, &["docs/q4"], "/home/u", "/home/u/", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "/home/u/Docs/Q4_Report.pdf");
+
+        let hits2 =
+            search_top_matches(&idx, &delta, &["report", "docs"], "/home/u", "/home/u/", 10);
+        assert_eq!(hits2.len(), 1);
+        assert_eq!(hits2[0].path, "/home/u/Docs/Q4_Report.pdf");
+
+        let empty = search_top_matches(&idx, &delta, &["docs", "nope"], "/home/u", "/home/u/", 10);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn root_level_file_has_single_leading_slash() {
+        let idx = make_test_index(&[("", "vmlinuz", 500, 1024, false)]);
+        let delta = LiveDelta::default();
+
+        assert_eq!(idx.get_full_path(&idx.entries[0]), "/vmlinuz");
+        let hits = search_top_matches(&idx, &delta, &["/vmlinuz"], "/home/u", "/home/u/", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "/vmlinuz");
+    }
+
+    #[test]
+    fn shadowed_matches_do_not_starve_limit() {
+        let rows: Vec<_> = (100u32..125)
+            .map(|m| {
+                (
+                    "/home/u/docs",
+                    Box::leak(format!("item_{m}.txt").into_boxed_str()) as &str,
+                    m,
+                    10u64,
+                    false,
+                )
+            })
+            .collect();
+        let idx = make_test_index(&rows);
+        let mut delta = LiveDelta::default();
+        for m in 105..125 {
+            delta.record_remove(format!("/home/u/docs/item_{m}.txt"), false);
+        }
+
+        let hits = search_top_matches(&idx, &delta, &["item_"], "/home/u", "/home/u/", 3);
+        let mtimes: Vec<u64> = hits.iter().map(|h| h.mtime).collect();
+        assert_eq!(mtimes, vec![104, 103, 102]);
+    }
+
+    #[test]
+    fn name_chunk_rollover_across_4mib_boundary() {
+        let mut acc = IndexAccumulator::new();
+        let dirs = vec!["/data".to_string()];
+        // ~22,000 * 200 bytes > 4 MiB NAME_CHUNK_SIZE
+        let count = (NAME_CHUNK_SIZE / 200) + 1_000;
+        let mut names = String::with_capacity(count * 200);
+        let mut items = Vec::with_capacity(count);
+
+        for i in 0..count {
+            let name = format!("f_{i:05}_{:_<192}", "");
+            items.push(WorkerItem {
+                size_packed: pack_size(i as u64),
+                mtime: i as u32,
+                local_dir_idx: 0,
+                name_len: name.len() as u8,
+                is_dir: false,
+            });
+            names.push_str(&name);
+        }
+        acc.ingest(&items, &names, &dirs);
+
+        assert!(acc.name_chunks.len() >= 2);
+        let first = &acc.entry_chunks[0][0];
+        let last_chunk = acc.entry_chunks.last().unwrap();
+        let last = last_chunk.last().unwrap();
+
+        let idx = FileIndex {
+            entries: vec![*first, *last],
+            name_chunks: acc.name_chunks,
+            dirs_buf: acc.dirs_buf,
+            dir_offsets: acc.dir_offsets,
+            last_indexed_ts: 0,
+            last_scan_ms: 0,
+        };
+        assert!(idx.get_name(&idx.entries[0]).starts_with("f_00000_"));
+        assert!(idx
+            .get_name(&idx.entries[1])
+            .starts_with(&format!("f_{:05}_", count - 1)));
+    }
+}

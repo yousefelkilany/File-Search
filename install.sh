@@ -31,9 +31,13 @@ fi
 
 echo "==> Installing GNOME Shell extension..."
 EXT_DIR="$HOME/.local/share/gnome-shell/extensions/file-search-menu@local"
+rm -rf "$EXT_DIR"
+mkdir -p "$EXT_DIR/lib" "$EXT_DIR/prefs"
 install -Dm644 extension/metadata.json "$EXT_DIR/metadata.json"
 install -Dm644 extension/extension.js "$EXT_DIR/extension.js"
 install -Dm644 extension/prefs.js "$EXT_DIR/prefs.js"
+install -m644 -t "$EXT_DIR/lib" extension/lib/*.js
+install -m644 -t "$EXT_DIR/prefs" extension/prefs/*.js
 
 echo "==> Enabling and starting systemd user service..."
 systemctl --user daemon-reload
