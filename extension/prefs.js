@@ -23,26 +23,38 @@ function getWatchesConfigPath() {
     return GLib.build_filenamev([cfgDir, 'fast-file-search', 'watches.json']);
 }
 
-function loadWatchesSet() {
+const DEPTH_OPTIONS = [
+    { label: 'Depth 2', value: 2 },
+    { label: 'Depth 3 (Recommended)', value: 3 },
+    { label: 'Depth 4', value: 4 },
+    { label: 'Depth 5', value: 5 },
+    { label: 'Unlimited', value: null },
+];
+
+function loadWatchesConfig() {
     const path = getWatchesConfigPath();
     try {
         const [ok, bytes] = GLib.file_get_contents(path);
         if (ok) {
-            const text = new TextDecoder().decode(bytes);
-            const parsed = JSON.parse(text);
-            if (Array.isArray(parsed.paths))
-                return new Set(parsed.paths.filter(p => typeof p === 'string'));
+            const parsed = JSON.parse(new TextDecoder().decode(bytes));
+            return {
+                paths: new Set(Array.isArray(parsed.paths) ? parsed.paths : []),
+                excludes: new Set(Array.isArray(parsed.excludes) ? parsed.excludes : []),
+                maxDepth: parsed.max_depth === undefined ? 3 : parsed.max_depth,
+            };
         }
-    } catch (_e) {
-        // Fall through to empty set
-    }
-    return new Set();
+    } catch (_e) { }
+    return { paths: new Set(), excludes: new Set(), maxDepth: 3 };
 }
 
-function saveWatchesSet(set) {
+function saveWatchesConfig(pathsSet, excludesSet, maxDepth) {
     const path = getWatchesConfigPath();
     GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
-    const data = JSON.stringify({ paths: Array.from(set).sort() }, null, 2);
+    const data = JSON.stringify({
+        paths: Array.from(pathsSet).sort(),
+        excludes: Array.from(excludesSet).sort(),
+        max_depth: maxDepth,
+    }, null, 2);
     GLib.file_set_contents(path, data);
 }
 
@@ -127,9 +139,9 @@ function callManagerDbus(method, callback) {
 
 export default class FileSearchPreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
+
         window.set_default_size(640, 700);
 
-        const selected = loadWatchesSet();
         const boundRows = new Set();
 
         const page = new Adw.PreferencesPage({
@@ -154,33 +166,71 @@ export default class FileSearchPreferences extends ExtensionPreferences {
         });
         statusRow.add_suffix(applyBtn);
         statusGroup.add(statusRow);
+
+        let { paths: selected, excludes: excluded, maxDepth } = loadWatchesConfig();
+
+        const depthRow = new Adw.ComboRow({
+            title: 'Watch Depth Limit',
+            subtitle: 'Subfolder levels watched inside each checked directory',
+            model: new Gtk.StringList({ strings: DEPTH_OPTIONS.map(o => o.label) }),
+        });
+        const initialIdx = DEPTH_OPTIONS.findIndex(o => o.value === maxDepth);
+        depthRow.set_selected(initialIdx >= 0 ? initialIdx : 1);
+        statusGroup.add(depthRow);
+
         page.add(statusGroup);
+
+        let pollId = 0;
+        const stopPolling = () => {
+            if (pollId) {
+                GLib.source_remove(pollId);
+                pollId = 0;
+            }
+        };
+        window.connect('close-request', () => {
+            stopPolling();
+            return false;
+        });
 
         const updateStatusLabel = () => {
             callManagerDbus('GetWatchStatus', (err, vals) => {
                 if (err) {
                     statusRow.set_subtitle('Daemon not running (restart file-search-provider.service)');
+                    applyBtn.set_sensitive(true);
+                    stopPolling();
                     return;
                 }
-                const [active, limit] = vals;
-                statusRow.set_subtitle(
-                    `${active.toLocaleString()} / ${limit.toLocaleString()} kernel inotify watches in use`
-                );
+                const [active, limit, reloading] = vals;
+                if (reloading) {
+                    statusRow.set_subtitle(
+                        `Applying watches… (${active.toLocaleString()} / ${limit.toLocaleString()} so far)`
+                    );
+                } else {
+                    statusRow.set_subtitle(
+                        `${active.toLocaleString()} / ${limit.toLocaleString()} kernel inotify watches in use`
+                    );
+                    applyBtn.set_sensitive(true);
+                    stopPolling();
+                }
             });
         };
         updateStatusLabel();
 
         applyBtn.connect('clicked', () => {
             applyBtn.set_sensitive(false);
-            statusRow.set_subtitle('Applying watches…');
-            saveWatchesSet(selected);
+            statusRow.set_subtitle('Starting watch reload…');
+            saveWatchesConfig(selected, excluded, maxDepth);
             callManagerDbus('ReloadWatches', err => {
-                applyBtn.set_sensitive(true);
                 if (err) {
+                    applyBtn.set_sensitive(true);
                     statusRow.set_subtitle('Saved watches.json, but D-Bus ReloadWatches failed');
                     return;
                 }
-                updateStatusLabel();
+                stopPolling();
+                pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
+                    updateStatusLabel();
+                    return GLib.SOURCE_CONTINUE;
+                });
             });
         });
 
@@ -196,50 +246,99 @@ export default class FileSearchPreferences extends ExtensionPreferences {
             item => listChildDirs(item.path)
         );
 
-        const hasSelectedAncestor = path => {
-            for (const p of selected) {
-                if (path !== p && path.startsWith(p === '/' ? '/' : `${p}/`))
-                    return p;
+        const longestMatch = (path, set) => {
+            let best = null;
+            for (const p of set) {
+                if (path === p || path.startsWith(p === '/' ? '/' : `${p}/`)) {
+                    if (!best || p.length > best.length)
+                        best = p;
+                }
             }
-            return null;
+            return best;
         };
 
-        const hasSelectedDescendant = path => {
+        const getDepthFrom = (path, root) => {
+            if (path === root)
+                return 0;
+            const rel = root === '/' ? path.slice(1) : path.slice(root.length + 1);
+            return rel ? rel.split('/').length : 0;
+        };
+
+        const isEffectivelyWatched = path => {
+            const ancRoot = longestMatch(path, selected);
+            if (!ancRoot)
+                return false;
+            const ancExcl = longestMatch(path, excluded);
+            if (ancExcl && ancExcl.length >= ancRoot.length)
+                return false;
+            if (maxDepth !== null && getDepthFrom(path, ancRoot) > maxDepth)
+                return false;
+            return true;
+        };
+
+        const hasWatchedDescendant = path => {
             const prefix = path === '/' ? '/' : `${path}/`;
             for (const p of selected) {
-                if (p.startsWith(prefix))
+                if (p.startsWith(prefix) && isEffectivelyWatched(p))
+                    return true;
+            }
+            return false;
+        };
+
+        const hasParentRoot = path => {
+            for (const r of selected) {
+                if (r !== path && path.startsWith(r === '/' ? '/' : `${r}/`))
                     return true;
             }
             return false;
         };
 
         const syncRowWidget = state => {
-            const { path, check, hint } = state;
+            const { path, check, hint, pinBtn } = state;
             if (!path)
                 return;
 
             state.updating = true;
-            const ancestor = hasSelectedAncestor(path);
-            if (ancestor) {
+            check.set_sensitive(true);
+            if (isEffectivelyWatched(path)) {
                 check.set_inconsistent(false);
                 check.set_active(true);
-                check.set_sensitive(false);
-                hint.set_text(`via ${ancestor}`);
-            } else if (selected.has(path)) {
-                check.set_inconsistent(false);
-                check.set_active(true);
-                check.set_sensitive(true);
-                hint.set_text('');
-            } else if (hasSelectedDescendant(path)) {
+                const ancRoot = longestMatch(path, selected);
+                if (selected.has(path) && hasParentRoot(path)) {
+                    pinBtn.set_visible(true);
+                    pinBtn.set_active(true);
+                    hint.set_text('pinned root');
+                } else if (ancRoot && ancRoot !== path) {
+                    pinBtn.set_visible(true);
+                    pinBtn.set_active(false);
+                    hint.set_text(`via ${ancRoot}`);
+                } else {
+                    pinBtn.set_visible(false);
+                    pinBtn.set_active(false);
+                    hint.set_text('');
+                }
+            } else if (hasWatchedDescendant(path)) {
                 check.set_active(false);
                 check.set_inconsistent(true);
-                check.set_sensitive(true);
+                pinBtn.set_visible(false);
+                pinBtn.set_active(false);
                 hint.set_text('partial');
             } else {
                 check.set_inconsistent(false);
                 check.set_active(false);
-                check.set_sensitive(true);
-                hint.set_text('');
+                pinBtn.set_visible(false);
+                pinBtn.set_active(false);
+                if (excluded.has(path)) {
+                    hint.set_text('excluded');
+                } else {
+                    const ancRoot = longestMatch(path, selected);
+                    const ancExcl = longestMatch(path, excluded);
+                    const coveredByRoot = ancRoot && (!ancExcl || ancRoot.length > ancExcl.length);
+                    if (coveredByRoot && maxDepth !== null && getDepthFrom(path, ancRoot) > maxDepth)
+                        hint.set_text(`beyond depth ${maxDepth}`);
+                    else
+                        hint.set_text('');
+                }
             }
             state.updating = false;
         };
@@ -248,6 +347,11 @@ export default class FileSearchPreferences extends ExtensionPreferences {
             for (const state of boundRows)
                 syncRowWidget(state);
         };
+
+        depthRow.connect('notify::selected', () => {
+            maxDepth = DEPTH_OPTIONS[depthRow.get_selected()]?.value ?? 3;
+            refreshAllVisible();
+        });
 
         const factory = new Gtk.SignalListItemFactory();
         factory.connect('setup', (_f, listItem) => {
@@ -266,29 +370,65 @@ export default class FileSearchPreferences extends ExtensionPreferences {
                 css_classes: ['dim-label', 'caption'],
             });
 
+            const pinBtn = new Gtk.ToggleButton({
+                icon_name: 'view-pin-symbolic',
+                tooltip_text: 'Pin as watch root (reset depth limit from here)',
+                css_classes: ['flat', 'circular'],
+                valign: Gtk.Align.CENTER,
+                visible: false,
+            });
+
             rowBox.append(check);
             rowBox.append(icon);
             rowBox.append(label);
             rowBox.append(hint);
+            rowBox.append(pinBtn);
             expander.set_child(rowBox);
             listItem.set_child(expander);
 
-            const state = { path: null, check, label, hint, expander, updating: false };
+            const state = { path: null, check, label, hint, pinBtn, expander, updating: false };
             listItem._state = state;
+
+            pinBtn.connect('toggled', () => {
+                if (state.updating || !state.path)
+                    return;
+                const p = state.path;
+                if (pinBtn.get_active()) {
+                    excluded.delete(p);
+                    selected.add(p);
+                } else {
+                    selected.delete(p);
+                }
+                refreshAllVisible();
+            });
 
             check.connect('toggled', () => {
                 if (state.updating || !state.path)
                     return;
                 const p = state.path;
+                const prefix = `${p}/`;
                 if (check.get_active()) {
-                    const prefix = `${p}/`;
-                    for (const existing of Array.from(selected)) {
-                        if (existing.startsWith(prefix))
-                            selected.delete(existing);
+                    for (const e of Array.from(excluded)) {
+                        if (e === p || e.startsWith(prefix))
+                            excluded.delete(e);
                     }
-                    selected.add(p);
+                    for (const s of Array.from(selected)) {
+                        if (s.startsWith(prefix))
+                            selected.delete(s);
+                    }
+                    if (!isEffectivelyWatched(p))
+                        selected.add(p);
                 } else {
-                    selected.delete(p);
+                    for (const s of Array.from(selected)) {
+                        if (s === p || s.startsWith(prefix))
+                            selected.delete(s);
+                    }
+                    for (const e of Array.from(excluded)) {
+                        if (e.startsWith(prefix))
+                            excluded.delete(e);
+                    }
+                    if (isEffectivelyWatched(p))
+                        excluded.add(p);
                 }
                 refreshAllVisible();
             });

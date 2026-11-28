@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -657,27 +658,39 @@ struct FileSearchManager {
 #[interface(name = "org.local.FileSearch.Manager")]
 impl FileSearchManager {
     #[zbus(name = "ReloadWatches")]
-    async fn reload_watches(&self) -> u32 {
+    async fn reload_watches(&self) -> bool {
+        let reloading = {
+            let mgr = self.watch_mgr.lock().unwrap();
+            Arc::clone(&mgr.reloading)
+        };
+        if reloading.swap(true, Ordering::SeqCst) {
+            return false; // reload already in progress
+        }
+
         let mgr = Arc::clone(&self.watch_mgr);
-        self.rt
-            .spawn_blocking(move || {
-                let roots = load_or_init_watches();
-                let count = mgr.lock().unwrap().apply_roots(&roots);
-                eprintln!(
-                    "Reloaded watches: {} directories across {} roots",
-                    count,
-                    roots.len()
-                );
-                count
-            })
-            .await
-            .unwrap_or(0)
+        self.rt.spawn_blocking(move || {
+            let cfg = load_or_init_watches();
+            let count = mgr.lock().unwrap().apply_config(&cfg);
+            reloading.store(false, Ordering::SeqCst);
+            eprintln!(
+                "Reloaded watches: {} directories across {} roots (max_depth={:?}, excludes={})",
+                count,
+                cfg.paths.len(),
+                cfg.max_depth,
+                cfg.excludes.len()
+            );
+        });
+        true
     }
 
     #[zbus(name = "GetWatchStatus")]
-    async fn get_watch_status(&self) -> (u32, u64) {
-        let count = self.watch_mgr.lock().unwrap().active_count();
-        (count, read_max_user_watches())
+    async fn get_watch_status(&self) -> (u32, u64, bool) {
+        let mgr = self.watch_mgr.lock().unwrap();
+        (
+            mgr.active_count(),
+            read_max_user_watches(),
+            mgr.reloading.load(Ordering::Relaxed),
+        )
     }
 }
 

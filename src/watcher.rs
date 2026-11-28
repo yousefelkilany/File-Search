@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::UNIX_EPOCH;
 
@@ -12,7 +13,29 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchesConfig {
+    #[serde(default)]
     pub paths: Vec<String>,
+    #[serde(default)]
+    pub excludes: Vec<String>,
+    #[serde(default = "default_max_depth")]
+    pub max_depth: Option<usize>,
+}
+
+fn default_max_depth() -> Option<usize> {
+    Some(3)
+}
+
+#[inline]
+pub fn is_junk_dir_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("$RECYCLE.BIN")
+        || name.eq_ignore_ascii_case("System Volume Information")
+        || name.eq_ignore_ascii_case("$WinREAgent")
+        || name.eq_ignore_ascii_case("Config.Msi")
+        || name == "lost+found"
+        || name == ".Spotlight-V100"
+        || name == ".fseventsd"
+        || name == ".Trashes"
+        || name.starts_with(".Trash-")
 }
 
 pub fn watches_config_path() -> Option<PathBuf> {
@@ -26,15 +49,14 @@ pub fn watches_config_path() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".config/fast-file-search/watches.json"))
 }
 
-pub fn load_or_init_watches() -> Vec<PathBuf> {
+pub fn load_or_init_watches() -> WatchesConfig {
     if let Some(cfg_path) = watches_config_path() {
         if let Ok(raw) = fs::read_to_string(&cfg_path) {
             if let Ok(parsed) = serde_json::from_str::<WatchesConfig>(&raw) {
-                return parsed.paths.into_iter().map(PathBuf::from).collect();
+                return parsed;
             }
         }
 
-        // First-run defaults: existing user folders under $HOME
         let mut defaults = Vec::new();
         if let Ok(home) = std::env::var("HOME") {
             for sub in ["Desktop", "Documents", "Downloads", "Projects"] {
@@ -44,18 +66,24 @@ pub fn load_or_init_watches() -> Vec<PathBuf> {
                 }
             }
         }
+        let cfg = WatchesConfig {
+            paths: defaults,
+            excludes: Vec::new(),
+            max_depth: default_max_depth(),
+        };
         if let Some(parent) = cfg_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let cfg = WatchesConfig {
-            paths: defaults.clone(),
-        };
         if let Ok(json) = serde_json::to_string_pretty(&cfg) {
             let _ = fs::write(&cfg_path, json);
         }
-        return defaults.into_iter().map(PathBuf::from).collect();
+        return cfg;
     }
-    Vec::new()
+    WatchesConfig {
+        paths: Vec::new(),
+        excludes: Vec::new(),
+        max_depth: default_max_depth(),
+    }
 }
 
 pub fn read_max_user_watches() -> u64 {
@@ -78,7 +106,7 @@ pub struct LiveDelta {
     pub seq: u64,
     pub added: HashMap<String, LiveEntry>,
     pub removed: HashMap<String, u64>,
-    pub removed_dirs: HashMap<String, u64>, // keys end with '/'
+    pub removed_dirs: HashMap<String, u64>,
 }
 
 impl LiveDelta {
@@ -138,19 +166,6 @@ impl LiveDelta {
     }
 }
 
-#[inline]
-pub fn is_junk_dir_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("$RECYCLE.BIN")
-        || name.eq_ignore_ascii_case("System Volume Information")
-        || name.eq_ignore_ascii_case("$WinREAgent")
-        || name.eq_ignore_ascii_case("Config.Msi")
-        || name == "lost+found"
-        || name == ".Spotlight-V100"
-        || name == ".fseventsd"
-        || name == ".Trashes"
-        || name.starts_with(".Trash-")
-}
-
 fn build_user_gitignore() -> Gitignore {
     let mut gb = GitignoreBuilder::new("/");
     if let Ok(home) = std::env::var("HOME") {
@@ -167,8 +182,44 @@ fn build_user_gitignore() -> Gitignore {
         .unwrap_or_else(|_| GitignoreBuilder::new("/").build().unwrap())
 }
 
-fn make_walk_builder(root: &Path) -> WalkBuilder {
+/// Longest matching prefix between `roots` and `excludes` wins.
+fn is_excluded_by_config(path: &Path, roots: &[PathBuf], excludes: &[PathBuf]) -> bool {
+    let best_root_len = roots
+        .iter()
+        .filter(|r| path.starts_with(r))
+        .map(|r| r.as_os_str().len())
+        .max()
+        .unwrap_or(0);
+    let best_excl_len = excludes
+        .iter()
+        .filter(|ex| path.starts_with(ex))
+        .map(|ex| ex.as_os_str().len())
+        .max()
+        .unwrap_or(0);
+    best_excl_len > best_root_len
+}
+
+fn depth_from_roots(path: &Path, roots: &[PathBuf]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for root in roots {
+        if let Ok(rel) = path.strip_prefix(root) {
+            let d = rel.components().count();
+            best = Some(best.map_or(d, |prev| prev.min(d)));
+        }
+    }
+    best
+}
+
+fn make_walk_builder(
+    root: &Path,
+    roots: Vec<PathBuf>,
+    excludes: Vec<PathBuf>,
+    max_depth: Option<usize>,
+) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
+    if let Some(d) = max_depth {
+        builder.max_depth(Some(d));
+    }
     if let Ok(home) = std::env::var("HOME") {
         let p1 = PathBuf::from(format!("{home}/.config/fast-file-search/ignore"));
         if p1.exists() {
@@ -179,20 +230,27 @@ fn make_walk_builder(root: &Path) -> WalkBuilder {
             builder.add_ignore(p2);
         }
     }
-    builder.hidden(false).ignore(true).filter_entry(|entry| {
-        if entry.file_name() == ".git" {
-            return false;
-        }
-
-        if is_junk_dir_name(entry.file_name().to_str().unwrap_or("")) {
-            return false;
-        }
-
-        !matches!(
-            entry.path().to_str(),
-            Some("/proc" | "/sys" | "/dev" | "/run" | "/tmp" | "/lost+found")
-        )
-    });
+    builder
+        .hidden(false)
+        .ignore(true)
+        .filter_entry(move |entry| {
+            if entry.file_name() == ".git" {
+                return false;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                if is_junk_dir_name(name) {
+                    return false;
+                }
+            }
+            let p = entry.path();
+            if matches!(
+                p.to_str(),
+                Some("/proc" | "/sys" | "/dev" | "/run" | "/tmp")
+            ) {
+                return false;
+            }
+            !is_excluded_by_config(p, &roots, &excludes)
+        });
     builder
 }
 
@@ -200,6 +258,10 @@ pub struct WatchManager {
     watcher: RecommendedWatcher,
     watched_dirs: HashSet<PathBuf>,
     gitignore: Gitignore,
+    roots: Vec<PathBuf>,
+    excludes: Vec<PathBuf>,
+    max_depth: Option<usize>,
+    pub reloading: Arc<AtomicBool>,
 }
 
 impl WatchManager {
@@ -208,6 +270,10 @@ impl WatchManager {
             watcher,
             watched_dirs: HashSet::new(),
             gitignore: build_user_gitignore(),
+            roots: Vec::new(),
+            excludes: Vec::new(),
+            max_depth: default_max_depth(),
+            reloading: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -215,15 +281,24 @@ impl WatchManager {
         self.watched_dirs.len() as u32
     }
 
-    pub fn apply_roots(&mut self, roots: &[PathBuf]) -> u32 {
+    pub fn apply_config(&mut self, cfg: &WatchesConfig) -> u32 {
         self.gitignore = build_user_gitignore();
+        self.roots = cfg.paths.iter().map(PathBuf::from).collect();
+        self.excludes = cfg.excludes.iter().map(PathBuf::from).collect();
+        self.max_depth = cfg.max_depth;
 
         let mut desired_dirs = HashSet::new();
-        for root in roots {
+        for root in &self.roots {
             if !root.is_dir() {
                 continue;
             }
-            for result in make_walk_builder(root).build() {
+            let wb = make_walk_builder(
+                root,
+                self.roots.clone(),
+                self.excludes.clone(),
+                self.max_depth,
+            );
+            for result in wb.build() {
                 if let Ok(entry) = result {
                     if entry.file_type().map_or(false, |ft| ft.is_dir()) {
                         desired_dirs.insert(entry.into_path());
@@ -266,10 +341,13 @@ impl WatchManager {
     }
 
     fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
-        if path
-            .components()
-            .any(|c| c.as_os_str().to_str().map_or(false, is_junk_dir_name))
-        {
+        if path.components().any(|c| {
+            let s = c.as_os_str();
+            s == ".git" || s.to_str().map_or(false, is_junk_dir_name)
+        }) {
+            return true;
+        }
+        if is_excluded_by_config(path, &self.roots, &self.excludes) {
             return true;
         }
         self.gitignore
@@ -278,8 +356,27 @@ impl WatchManager {
     }
 
     fn watch_new_subtree(&mut self, dir: &Path) -> Vec<(String, u64, u32, bool)> {
+        let cur_depth = depth_from_roots(dir, &self.roots).unwrap_or(0);
+        let within_limit = self.max_depth.map_or(true, |md| cur_depth <= md);
+        if !within_limit {
+            // Still record the directory itself (its parent was watched), just don't descend/watch deeper
+            if let Ok(meta) = fs::symlink_metadata(dir) {
+                let mtime = meta
+                    .modified()
+                    .unwrap_or(UNIX_EPOCH)
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
+                    .unwrap_or(0);
+                return vec![(dir.to_string_lossy().into_owned(), meta.len(), mtime, true)];
+            }
+            return Vec::new();
+        }
+
+        let remaining = self.max_depth.map(|md| md.saturating_sub(cur_depth));
         let mut discovered = Vec::new();
-        for result in make_walk_builder(dir).build() {
+        let wb = make_walk_builder(dir, self.roots.clone(), self.excludes.clone(), remaining);
+
+        for result in wb.build() {
             let Ok(entry) = result else { continue };
             let Ok(meta) = entry.metadata() else { continue };
             let is_dir = meta.is_dir();
@@ -396,12 +493,14 @@ pub fn start_watcher(delta: Arc<RwLock<LiveDelta>>) -> Arc<Mutex<WatchManager>> 
     .expect("failed to initialize inotify watcher");
 
     let watch_mgr = Arc::new(Mutex::new(WatchManager::new(watcher)));
-    let roots = load_or_init_watches();
-    let count = watch_mgr.lock().unwrap().apply_roots(&roots);
+    let cfg = load_or_init_watches();
+    let count = watch_mgr.lock().unwrap().apply_config(&cfg);
     eprintln!(
-        "Watching {} directories across {} configured roots",
+        "Watching {} directories across {} roots (max_depth={:?}, excludes={})",
         count,
-        roots.len()
+        cfg.paths.len(),
+        cfg.max_depth,
+        cfg.excludes.len()
     );
 
     let mgr_bg = Arc::clone(&watch_mgr);
