@@ -10,3 +10,6 @@ rayon = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 zbus = "6"
 zstd = "0.13"
+notify = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

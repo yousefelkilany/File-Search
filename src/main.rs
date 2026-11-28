@@ -1,3 +1,9 @@
+mod watcher;
+use watcher::{
+    is_junk_dir_name, load_or_init_watches, read_max_user_watches, start_watcher, LiveDelta,
+    WatchManager,
+};
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -500,9 +506,14 @@ fn build_index() -> FileIndex {
     }
 
     builder.hidden(false).ignore(true).filter_entry(|entry| {
+        if let Some(name) = entry.file_name().to_str() {
+            if is_junk_dir_name(name) {
+                return false;
+            }
+        }
         !matches!(
             entry.path().to_str(),
-            Some("/proc" | "/sys" | "/dev" | "/run" | "/tmp" | "/lost+found")
+            Some("/proc" | "/sys" | "/dev" | "/run" | "/tmp")
         )
     });
 
@@ -631,10 +642,43 @@ struct CachedMeta {
 
 struct FileSearchProvider {
     index: Arc<RwLock<FileIndex>>,
+    delta: Arc<RwLock<LiveDelta>>,
     recent_meta: Mutex<HashMap<String, CachedMeta>>,
     home: String,
     home_slash: String,
     rt: tokio::runtime::Handle,
+}
+
+struct FileSearchManager {
+    watch_mgr: Arc<Mutex<WatchManager>>,
+    rt: tokio::runtime::Handle,
+}
+
+#[interface(name = "org.local.FileSearch.Manager")]
+impl FileSearchManager {
+    #[zbus(name = "ReloadWatches")]
+    async fn reload_watches(&self) -> u32 {
+        let mgr = Arc::clone(&self.watch_mgr);
+        self.rt
+            .spawn_blocking(move || {
+                let roots = load_or_init_watches();
+                let count = mgr.lock().unwrap().apply_roots(&roots);
+                eprintln!(
+                    "Reloaded watches: {} directories across {} roots",
+                    count,
+                    roots.len()
+                );
+                count
+            })
+            .await
+            .unwrap_or(0)
+    }
+
+    #[zbus(name = "GetWatchStatus")]
+    async fn get_watch_status(&self) -> (u32, u64) {
+        let count = self.watch_mgr.lock().unwrap().active_count();
+        (count, read_max_user_watches())
+    }
 }
 
 #[interface(name = "org.gnome.Shell.SearchProvider2")]
@@ -656,6 +700,40 @@ impl FileSearchProvider {
         let home_slash = self.home_slash.as_str();
         let first_term = clean_terms[0];
 
+        let delta = self.delta.read().unwrap();
+        let has_delta = !delta.is_empty();
+
+        // 1. Search LiveDelta first (brand-new / recently modified files)
+        let mut d_buckets: [Vec<(u32, &str, &watcher::LiveEntry)>; 4] = Default::default();
+        if has_delta {
+            let mut scratch = String::new();
+            for (path, entry) in &delta.added {
+                let Some(slash_idx) = path.rfind('/') else {
+                    continue;
+                };
+                let dir = &path[..slash_idx];
+                let name = &path[slash_idx + 1..];
+
+                if clean_terms.iter().all(|t| contains_ignore_case(name, t)) {
+                    if name.len() >= first_term.len()
+                        && name.as_bytes()[..first_term.len()]
+                            .eq_ignore_ascii_case(first_term.as_bytes())
+                    {
+                        d_buckets[0].push((entry.mtime, path.as_str(), entry));
+                    } else if !home.is_empty() && (dir == home || dir.starts_with(home_slash)) {
+                        d_buckets[1].push((entry.mtime, path.as_str(), entry));
+                    } else {
+                        d_buckets[2].push((entry.mtime, path.as_str(), entry));
+                    }
+                } else if entry_matches_path(dir, name, &clean_terms, &mut scratch) {
+                    d_buckets[3].push((entry.mtime, path.as_str(), entry));
+                }
+            }
+            for b in &mut d_buckets {
+                b.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            }
+        }
+
         #[derive(Default)]
         struct Buckets {
             b0: Vec<usize>,
@@ -673,25 +751,45 @@ impl FileSearchProvider {
                 let name = index.get_name(entry);
                 let dir = index.get_dir(entry);
 
+                let mut matched_bucket: Option<usize> = None;
                 if clean_terms.iter().all(|t| contains_ignore_case(name, t)) {
                     if name.len() >= first_term.len()
                         && name.as_bytes()[..first_term.len()]
                             .eq_ignore_ascii_case(first_term.as_bytes())
                     {
                         if acc.b0.len() < MAX_RESULTS {
-                            acc.b0.push(idx);
+                            matched_bucket = Some(0);
                         }
                     } else if !home.is_empty() && (dir == home || dir.starts_with(home_slash)) {
                         if acc.b1.len() < MAX_RESULTS {
-                            acc.b1.push(idx);
+                            matched_bucket = Some(1);
                         }
                     } else if acc.b2.len() < MAX_RESULTS {
-                        acc.b2.push(idx);
+                        matched_bucket = Some(2);
                     }
                 } else if acc.b3.len() < MAX_RESULTS
                     && entry_matches_path(dir, name, &clean_terms, &mut acc.scratch)
                 {
-                    acc.b3.push(idx);
+                    matched_bucket = Some(3);
+                }
+
+                if let Some(b) = matched_bucket {
+                    if has_delta {
+                        acc.scratch.clear();
+                        acc.scratch.reserve(dir.len() + 1 + name.len());
+                        acc.scratch.push_str(dir);
+                        acc.scratch.push('/');
+                        acc.scratch.push_str(name);
+                        if delta.is_shadowed_or_removed(&acc.scratch) {
+                            return acc;
+                        }
+                    }
+                    match b {
+                        0 => acc.b0.push(idx),
+                        1 => acc.b1.push(idx),
+                        2 => acc.b2.push(idx),
+                        _ => acc.b3.push(idx),
+                    }
                 }
                 acc
             })
@@ -710,38 +808,47 @@ impl FileSearchProvider {
                 a
             });
 
-        let mut picked = Vec::with_capacity(MAX_RESULTS);
-        for bucket in [buckets.b0, buckets.b1, buckets.b2, buckets.b3] {
-            for idx in bucket {
-                picked.push(idx);
-                if picked.len() >= MAX_RESULTS {
-                    break;
-                }
-            }
-            if picked.len() >= MAX_RESULTS {
-                break;
-            }
-        }
-
-        if picked.is_empty() {
-            return vec![NO_RESULTS_ID.to_string()];
-        }
-
+        let base_buckets = [buckets.b0, buckets.b1, buckets.b2, buckets.b3];
         let mut cache = self.recent_meta.lock().unwrap();
         cache.clear();
-        let mut ids = Vec::with_capacity(picked.len());
-        for idx in picked {
-            let e = &index.entries[idx];
-            let path = index.get_full_path(e);
-            cache.insert(
-                path.clone(),
-                CachedMeta {
-                    mtime: e.mtime as u64,
-                    size: e.size(),
-                    is_dir: e.is_dir(),
-                },
-            );
-            ids.push(path);
+        let mut ids = Vec::with_capacity(MAX_RESULTS);
+
+        for b in 0..4 {
+            for &(_, path, le) in &d_buckets[b] {
+                if ids.len() >= MAX_RESULTS {
+                    break;
+                }
+                let owned = path.to_string();
+                cache.insert(
+                    owned.clone(),
+                    CachedMeta {
+                        mtime: le.mtime as u64,
+                        size: le.size,
+                        is_dir: le.is_dir,
+                    },
+                );
+                ids.push(owned);
+            }
+            for &idx in &base_buckets[b] {
+                if ids.len() >= MAX_RESULTS {
+                    break;
+                }
+                let e = &index.entries[idx];
+                let path = index.get_full_path(e);
+                cache.insert(
+                    path.clone(),
+                    CachedMeta {
+                        mtime: e.mtime as u64,
+                        size: e.size(),
+                        is_dir: e.is_dir(),
+                    },
+                );
+                ids.push(path);
+            }
+        }
+
+        if ids.is_empty() {
+            return vec![NO_RESULTS_ID.to_string()];
         }
         ids
     }
@@ -841,6 +948,7 @@ impl FileSearchProvider {
     #[zbus(name = "LaunchSearch")]
     async fn launch_search(&self, terms: Vec<String>, _timestamp: u32) {
         let index_arc = Arc::clone(&self.index);
+        let delta_arc = Arc::clone(&self.delta);
 
         let _ = self.rt.spawn_blocking(move || {
             let clean_terms: Vec<&str> = terms
@@ -848,27 +956,66 @@ impl FileSearchProvider {
                 .map(|t| t.trim())
                 .filter(|t| !t.is_empty())
                 .collect();
-
-            let max_export = 50_000;
+let max_export = 50_000;
             let mut matches = Vec::with_capacity(max_export);
             {
                 let index = index_arc.read().unwrap();
+                let delta = delta_arc.read().unwrap();
+                let has_delta = !delta.is_empty();
                 let mut scratch = String::new();
-                for e in index.entries.iter() {
-                    let dir = index.get_dir(e);
-                    let name = index.get_name(e);
-                    if clean_terms.is_empty()
-                        || entry_matches_path(dir, name, &clean_terms, &mut scratch)
-                    {
-                        matches.push((
-                            e.size(),
-                            e.mtime as u64,
-                            e.is_dir(),
-                            dir.to_string(),
-                            name.to_string(),
-                        ));
-                        if matches.len() >= max_export {
-                            break;
+
+                if has_delta {
+                    let mut live_matches = Vec::new();
+                    for (path, entry) in &delta.added {
+                        let Some(slash_idx) = path.rfind('/') else {
+                            continue;
+                        };
+                        let dir = &path[..slash_idx];
+                        let name = &path[slash_idx + 1..];
+                        if clean_terms.is_empty()
+                            || entry_matches_path(dir, name, &clean_terms, &mut scratch)
+                        {
+                            live_matches.push((
+                                entry.size,
+                                entry.mtime as u64,
+                                entry.is_dir,
+                                dir.to_string(),
+                                name.to_string(),
+                            ));
+                        }
+                    }
+                    live_matches.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                    live_matches.truncate(max_export);
+                    matches.extend(live_matches);
+                }
+
+                if matches.len() < max_export {
+                    for e in index.entries.iter() {
+                        let dir = index.get_dir(e);
+                        let name = index.get_name(e);
+                        if clean_terms.is_empty()
+                            || entry_matches_path(dir, name, &clean_terms, &mut scratch)
+                        {
+                            if has_delta {
+                                scratch.clear();
+                                scratch.reserve(dir.len() + 1 + name.len());
+                                scratch.push_str(dir);
+                                scratch.push('/');
+                                scratch.push_str(name);
+                                if delta.is_shadowed_or_removed(&scratch) {
+                                    continue;
+                                }
+                            }
+                            matches.push((
+                                e.size(),
+                                e.mtime as u64,
+                                e.is_dir(),
+                                dir.to_string(),
+                                name.to_string(),
+                            ));
+                            if matches.len() >= max_export {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1112,6 +1259,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let index = Arc::new(RwLock::new(FileIndex::default()));
+    let delta = Arc::new(RwLock::new(LiveDelta::default()));
+    let rt = tokio::runtime::Handle::current();
+
     let home = std::env::var("HOME").unwrap_or_default();
     let home_slash = if home.is_empty() {
         String::new()
@@ -1120,19 +1270,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let conn = Connection::session().await?;
-    conn.object_server()
-        .at(
-            "/org/local/FileSearch/SearchProvider",
-            FileSearchProvider {
-                index: Arc::clone(&index),
-                recent_meta: Mutex::new(HashMap::new()),
-                home,
-                home_slash,
-                rt: tokio::runtime::Handle::current(),
-            },
-        )
-        .await?;
-
     match conn
         .request_name_with_flags("org.local.FileSearch", RequestNameFlags::empty())
         .await
@@ -1145,7 +1282,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => return Err(e.into()),
     }
 
+    let watch_mgr = start_watcher(Arc::clone(&delta));
+    let obj_server = conn.object_server();
+    obj_server
+        .at(
+            "/org/local/FileSearch/SearchProvider",
+            FileSearchProvider {
+                index: Arc::clone(&index),
+                delta: Arc::clone(&delta),
+                recent_meta: Mutex::new(HashMap::new()),
+                home,
+                home_slash,
+                rt: rt.clone(),
+            },
+        )
+        .await?;
+    obj_server
+        .at(
+            "/org/local/FileSearch/SearchProvider",
+            FileSearchManager {
+                watch_mgr: Arc::clone(&watch_mgr),
+                rt,
+            },
+        )
+        .await?;
+
     let refresh_index = Arc::clone(&index);
+    let refresh_delta = Arc::clone(&delta);
     tokio::spawn(async move {
         let loaded_from_disk =
             if let Ok(Some(cached)) = tokio::task::spawn_blocking(load_index_cache).await {
@@ -1166,6 +1329,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         loop {
+            let scan_start_seq = refresh_delta.read().unwrap().seq;
+
             if let Ok(new_data) = tokio::task::spawn_blocking(|| {
                 let idx = build_index();
                 if let Err(e) = save_index_cache(&idx) {
@@ -1179,11 +1344,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut guard = refresh_index.write().unwrap();
                     *guard = new_data;
                 }
+                {
+                    let mut d_guard = refresh_delta.write().unwrap();
+                    d_guard.prune_up_to(scan_start_seq);
+                }
                 unsafe {
                     malloc_trim(0);
                 }
             }
-            tokio::time::sleep(Duration::from_secs(1800)).await;
+            tokio::time::sleep(Duration::from_secs(7200)).await;
         }
     });
 
