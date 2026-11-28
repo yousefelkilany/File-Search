@@ -103,7 +103,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-HEADER=$(printf "  \033[1;38;2;137;180;250m↵\033[0m Open   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;137;180;250m^O\033[0m Nautilus   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;137;180;250m^Y\033[0m Copy Path   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;137;180;250m^/\033[0m Preview   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;137;180;250mEsc\033[0m Quit\n  \033[1;38;2;203;166;247mAlt-M\033[0m Date   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;203;166;247mAlt-S\033[0m Size   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;203;166;247mAlt-N\033[0m Name   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;203;166;247mAlt-P\033[0m Path   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;249;226;175m^R\033[0m Rank/Order")
+HEADER=$(printf "  \033[1;38;2;137;180;250m↵\033[0m Open   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;137;180;250m^O\033[0m Files   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;137;180;250m^T\033[0m Term   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;137;180;250m^D\033[0m Drag   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;137;180;250m^Y\033[0m Copy   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;137;180;250m^/\033[0m Preview\n  \033[1;38;2;203;166;247mAlt-M\033[0m Date   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;203;166;247mAlt-S\033[0m Size   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;203;166;247mAlt-N\033[0m Name   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;203;166;247mAlt-P\033[0m Path   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;249;226;175m^R\033[0m Rank   \033[38;2;108;112;134m•\033[0m   \033[1;38;2;137;180;250mEsc\033[0m Quit")
 
 PREVIEW_SCRIPT='
   p={7}
@@ -170,7 +170,7 @@ border:#585b70,\
 label:#89b4fa:bold,\
 query:#ffffff:regular,\
 gutter:#1e1e2e" \
-	--expect=ctrl-o,ctrl-y \
+	--expect=ctrl-o,ctrl-y,ctrl-t,ctrl-d \
 	--bind="alt-m:reload(\"$SCRIPT_PATH\" --sort mtime \"$DATA_FILE\" \"$STATE_FILE\")+transform-prompt(\"$SCRIPT_PATH\" --prompt \"$STATE_FILE\")" \
 	--bind="alt-s:reload(\"$SCRIPT_PATH\" --sort size \"$DATA_FILE\" \"$STATE_FILE\")+transform-prompt(\"$SCRIPT_PATH\" --prompt \"$STATE_FILE\")" \
 	--bind="alt-n:reload(\"$SCRIPT_PATH\" --sort name \"$DATA_FILE\" \"$STATE_FILE\")+transform-prompt(\"$SCRIPT_PATH\" --prompt \"$STATE_FILE\")" \
@@ -205,14 +205,10 @@ path_to_uri() {
 	printf '%s' "$out"
 }
 
+dir="$([[ -d "$file" ]] && printf '%s' "$file" || dirname "$file")"
+
 case "$key" in
 ctrl-o)
-	if [[ -d "$file" ]]; then
-		dir="$file"
-	else
-		dir="$(dirname "$file")"
-	fi
-
 	uri="$(path_to_uri "$file")"
 	busctl --user call org.freedesktop.FileManager1 \
 		/org/freedesktop/FileManager1 \
@@ -222,10 +218,37 @@ ctrl-o)
 
 ctrl-y)
 	if command -v wl-copy >/dev/null 2>&1; then
-		printf "%s" "$file" | wl-copy
-		# command -v notify-send >/dev/null 2>&1 && notify-send "Fast File Search" "Copied to clipboard: $file"
+		printf "%s" "$file" | nohup wl-copy >/dev/null 2>&1
 	elif command -v xclip >/dev/null 2>&1; then
 		printf "%s" "$file" | xclip -selection clipboard
+	fi
+	;;
+
+ctrl-t)
+	if command -v ptyxis >/dev/null 2>&1; then
+		setsid -f ptyxis --new-window -d "$dir" >/dev/null 2>&1
+	elif command -v kgx >/dev/null 2>&1; then
+		setsid -f kgx --working-directory "$dir" >/dev/null 2>&1
+	elif command -v gnome-terminal >/dev/null 2>&1; then
+		setsid -f gnome-terminal --working-directory "$dir" >/dev/null 2>&1
+	elif command -v x-terminal-emulator >/dev/null 2>&1; then
+		(cd "$dir" && setsid -f x-terminal-emulator >/dev/null 2>&1)
+	fi
+	;;
+
+ctrl-d)
+	drag_tool=""
+	for cand in "$HOME/.cargo/bin/ripdrag" ripdrag dragon-drop dragon; do
+		if command -v "$cand" >/dev/null 2>&1; then
+			drag_tool="$cand"
+			break
+		fi
+	done
+	if [[ -n "$drag_tool" ]]; then
+		setsid -f "$drag_tool" -x "$file" >/dev/null 2>&1
+	else
+		command -v notify-send >/dev/null 2>&1 &&
+			notify-send "Fast File Search" "Drag tool not found (install: cargo install ripdrag)"
 	fi
 	;;
 
