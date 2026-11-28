@@ -633,6 +633,7 @@ struct FileSearchProvider {
     recent_meta: Mutex<HashMap<String, CachedMeta>>,
     home: String,
     home_slash: String,
+    rt: tokio::runtime::Handle,
 }
 
 #[interface(name = "org.gnome.Shell.SearchProvider2")]
@@ -840,7 +841,7 @@ impl FileSearchProvider {
     async fn launch_search(&self, terms: Vec<String>, _timestamp: u32) {
         let index_arc = Arc::clone(&self.index);
 
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = self.rt.spawn_blocking(move || {
             let clean_terms: Vec<&str> = terms
                 .iter()
                 .map(|t| t.trim())
@@ -978,6 +979,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 recent_meta: Mutex::new(HashMap::new()),
                 home,
                 home_slash,
+                rt: tokio::runtime::Handle::current(),
             },
         )
         .await?;

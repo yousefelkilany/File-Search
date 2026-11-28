@@ -23,9 +23,20 @@ function openTerminalInDir(dir) {
         Main.notify('Fast File Search', 'No supported terminal emulator found.');
         return;
     }
-    const launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
-    launcher.set_cwd(dir);
-    launcher.spawnv([term]);
+
+    const argsByTerm = {
+        'ptyxis': ['ptyxis', '--new-window', '-d', dir],
+        'kgx': ['kgx', '--working-directory', dir],
+        'gnome-terminal': ['gnome-terminal', '--working-directory', dir],
+    };
+
+    if (argsByTerm[term]) {
+        Gio.Subprocess.new(argsByTerm[term], Gio.SubprocessFlags.NONE);
+    } else {
+        const launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
+        launcher.set_cwd(dir);
+        launcher.spawnv([term]);
+    }
 }
 
 function findDragUtility() {
@@ -43,6 +54,32 @@ function findDragUtility() {
     }
     const candidates = ['ripdrag', 'dragon-drop', 'dragon'];
     return candidates.find(cmd => GLib.find_program_in_path(cmd) !== null) || null;
+}
+
+function showInFileManager(path) {
+    const uri = GLib.filename_to_uri(path, null);
+
+    Gio.DBus.session.call(
+        'org.freedesktop.FileManager1',
+        '/org/freedesktop/FileManager1',
+        'org.freedesktop.FileManager1',
+        'ShowItems',
+        new GLib.Variant('(ass)', [[uri], '']),
+        null,
+        Gio.DBusCallFlags.NONE,
+        5000,
+        null,
+        (conn, res) => {
+            try {
+                conn.call_finish(res);
+            } catch (_err) {
+                const dir = GLib.file_test(path, GLib.FileTest.IS_DIR)
+                    ? path
+                    : GLib.path_get_dirname(path);
+                Gio.Subprocess.new(['gio', 'open', dir], Gio.SubprocessFlags.NONE);
+            }
+        }
+    );
 }
 
 export default class FileSearchMenuExtension extends Extension {
@@ -104,20 +141,7 @@ export default class FileSearchMenuExtension extends Extension {
                     });
 
                     menu.addAction('Open Location', () => {
-                        if (GLib.find_program_in_path('nautilus')) {
-                            Gio.Subprocess.new(
-                                ['nautilus', '--select', path],
-                                Gio.SubprocessFlags.NONE
-                            );
-                        } else {
-                            const dir = GLib.file_test(path, GLib.FileTest.IS_DIR)
-                                ? path
-                                : GLib.path_get_dirname(path);
-                            Gio.Subprocess.new(
-                                ['gio', 'open', dir],
-                                Gio.SubprocessFlags.NONE
-                            );
-                        }
+                        showInFileManager(path);
                         Main.overview.hide();
                     });
 

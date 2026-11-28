@@ -19,6 +19,8 @@ sudo rm -f /usr/local/bin/file-search-provider
 sudo rm -f /usr/local/bin/fast-file-search-fzf
 sudo rm -f /usr/local/share/gnome-shell/search-providers/org.local.FileSearch.search-provider.ini
 
+rm -f /dev/shm/file_search_launch*.tsv /dev/shm/file_search_sort_state_*
+
 systemctl --user daemon-reload
 
 echo "Uninstalled. Log out and log back in to finish unloading from GNOME Shell."
