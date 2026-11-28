@@ -15,32 +15,122 @@ use zbus::{OwnedVariant, Variant};
 
 const MAX_RESULTS: usize = 100;
 const NO_RESULTS_ID: &str = "__NO_RESULTS__";
+const MAX_UNIQUE_DIRS: usize = 0x007F_FFFF; // 23 bits (8,388,607)
+
+const NAME_CHUNK_BITS: u32 = 22; // 4 MiB per chunk
+const NAME_CHUNK_SIZE: usize = 1 << NAME_CHUNK_BITS;
+const NAME_CHUNK_MASK: u32 = (NAME_CHUNK_SIZE as u32) - 1;
+const ENTRY_CHUNK_CAP: usize = 65_536; // 1 MiB per chunk
 
 // Hook to glibc's memory trimmer to return freed pages to Linux OS
 extern "C" {
     fn malloc_trim(pad: usize) -> i32;
 }
 
+#[inline]
+fn pack_size(size: u64) -> u32 {
+    const TWO_GIB: u64 = 1 << 31;
+    if size < TWO_GIB {
+        size as u32
+    } else {
+        let kib = (size >> 10).min(TWO_GIB - 1) as u32;
+        kib | 0x8000_0000
+    }
+}
+
+#[inline]
+fn unpack_size(packed: u32) -> u64 {
+    if (packed & 0x8000_0000) == 0 {
+        packed as u64
+    } else {
+        ((packed & 0x7FFF_FFFF) as u64) << 10
+    }
+}
+
 #[derive(Clone, Copy)]
 struct FileEntry {
-    size: u64,
+    size_packed: u32,
     mtime: u32,
-    path_offset: u32,
-    path_len: u16,
+    name_offset: u32, // bits 22..32: chunk_idx | bits 0..22: offset in chunk
+    // bits 0..23: dir_idx | bit 23: is_dir | bits 24..32: name_len (0..=255)
+    meta_bits: u32,
+}
+
+impl FileEntry {
+    #[inline]
+    fn new_packed(
+        size_packed: u32,
+        mtime: u32,
+        dir_idx: u32,
+        name_offset: u32,
+        name_len: u8,
+        is_dir: bool,
+    ) -> Self {
+        let meta_bits =
+            (dir_idx & 0x007F_FFFF) | ((is_dir as u32) << 23) | ((name_len as u32) << 24);
+        Self {
+            size_packed,
+            mtime,
+            name_offset,
+            meta_bits,
+        }
+    }
+
+    #[inline]
+    fn dir_idx(&self) -> usize {
+        (self.meta_bits & 0x007F_FFFF) as usize
+    }
+
+    #[inline]
+    fn is_dir(&self) -> bool {
+        (self.meta_bits & 0x0080_0000) != 0
+    }
+
+    #[inline]
+    fn name_len(&self) -> usize {
+        ((self.meta_bits >> 24) & 0xFF) as usize
+    }
+
+    #[inline]
+    fn size(&self) -> u64 {
+        unpack_size(self.size_packed)
+    }
 }
 
 #[derive(Default)]
 struct FileIndex {
     entries: Vec<FileEntry>,
-    paths: String,
+    name_chunks: Vec<String>,
+    dirs_buf: String,
+    dir_offsets: Vec<u32>, // length = num_dirs + 1
 }
 
 impl FileIndex {
     #[inline]
-    fn get_path(&self, entry: &FileEntry) -> &str {
-        let start = entry.path_offset as usize;
-        let end = start + entry.path_len as usize;
-        &self.paths[start..end]
+    fn get_name(&self, entry: &FileEntry) -> &str {
+        let chunk_idx = (entry.name_offset >> NAME_CHUNK_BITS) as usize;
+        let start = (entry.name_offset & NAME_CHUNK_MASK) as usize;
+        let end = start + entry.name_len();
+        &self.name_chunks[chunk_idx][start..end]
+    }
+
+    #[inline]
+    fn get_dir(&self, entry: &FileEntry) -> &str {
+        let idx = entry.dir_idx();
+        let start = self.dir_offsets[idx] as usize;
+        let end = self.dir_offsets[idx + 1] as usize;
+        &self.dirs_buf[start..end]
+    }
+
+    #[inline]
+    fn get_full_path(&self, entry: &FileEntry) -> String {
+        let dir = self.get_dir(entry);
+        let name = self.get_name(entry);
+        let mut s = String::with_capacity(dir.len() + 1 + name.len());
+        s.push_str(dir);
+        s.push('/');
+        s.push_str(name);
+        s
     }
 }
 
@@ -117,6 +207,22 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
+#[inline]
+fn entry_matches_path(dir: &str, name: &str, terms: &[&str], scratch: &mut String) -> bool {
+    if terms.iter().all(|t| !t.contains('/')) {
+        return terms
+            .iter()
+            .all(|t| contains_ignore_case(name, t) || contains_ignore_case(dir, t));
+    }
+
+    scratch.clear();
+    scratch.reserve(dir.len() + 1 + name.len());
+    scratch.push_str(dir);
+    scratch.push('/');
+    scratch.push_str(name);
+    terms.iter().all(|t| contains_ignore_case(scratch, t))
+}
+
 fn format_size(size: u64) -> String {
     if size >= 1_073_741_824 {
         format!("{:.1}G", size as f64 / 1_073_741_824.0)
@@ -152,12 +258,11 @@ fn get_pretty_date(ts: u64) -> String {
     }
 }
 
-fn guess_gicon(path: &str) -> &'static str {
-    let p = Path::new(path);
-    if p.is_dir() {
+fn guess_gicon(path: &str, is_dir: bool) -> &'static str {
+    if is_dir {
         return "folder";
     }
-    let ext = p
+    let ext = Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
@@ -173,24 +278,208 @@ fn guess_gicon(path: &str) -> &'static str {
     }
 }
 
+struct FlatDirTable {
+    slots: Vec<u32>, // stores dir_id + 1 (0 = empty)
+    mask: usize,
+}
+
+impl FlatDirTable {
+    fn new(initial_pow2: usize) -> Self {
+        let cap = initial_pow2.next_power_of_two().max(1024);
+        Self {
+            slots: vec![0; cap],
+            mask: cap - 1,
+        }
+    }
+
+    #[inline]
+    fn hash_bytes(bytes: &[u8]) -> usize {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        (h ^ (h >> 32)) as usize
+    }
+
+    fn grow(&mut self, dirs_buf: &str, dir_offsets: &[u32]) {
+        let new_cap = self.slots.len() * 2;
+        let new_mask = new_cap - 1;
+        let mut new_slots = vec![0u32; new_cap];
+
+        for &val in &self.slots {
+            if val != 0 {
+                let id = (val - 1) as usize;
+                let s = &dirs_buf[dir_offsets[id] as usize..dir_offsets[id + 1] as usize];
+                let mut pos = Self::hash_bytes(s.as_bytes()) & new_mask;
+                while new_slots[pos] != 0 {
+                    pos = (pos + 1) & new_mask;
+                }
+                new_slots[pos] = val;
+            }
+        }
+        self.slots = new_slots;
+        self.mask = new_mask;
+    }
+
+    fn get_or_insert(
+        &mut self,
+        dir: &str,
+        dirs_buf: &mut String,
+        dir_offsets: &mut Vec<u32>,
+    ) -> u32 {
+        let num_dirs = dir_offsets.len().saturating_sub(1);
+        if (num_dirs + 1) * 10 >= self.slots.len() * 6 {
+            self.grow(dirs_buf, dir_offsets);
+        }
+
+        let mut pos = Self::hash_bytes(dir.as_bytes()) & self.mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot == 0 {
+                if num_dirs >= MAX_UNIQUE_DIRS {
+                    return u32::MAX;
+                }
+                let id = num_dirs as u32;
+                dirs_buf.push_str(dir);
+                dir_offsets.push(dirs_buf.len() as u32);
+                self.slots[pos] = id + 1;
+                return id;
+            }
+            let id = (slot - 1) as usize;
+            let existing = &dirs_buf[dir_offsets[id] as usize..dir_offsets[id + 1] as usize];
+            if existing == dir {
+                return id as u32;
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+}
+
+struct IndexAccumulator {
+    entry_chunks: Vec<Vec<FileEntry>>,
+    name_chunks: Vec<String>,
+    dirs_buf: String,
+    dir_offsets: Vec<u32>,
+    dir_table: FlatDirTable,
+    local_to_global: Vec<u32>,
+}
+
+impl IndexAccumulator {
+    fn new() -> Self {
+        let mut dir_offsets = Vec::with_capacity(262_144);
+        dir_offsets.push(0);
+        Self {
+            entry_chunks: Vec::new(),
+            name_chunks: Vec::new(),
+            dirs_buf: String::with_capacity(16 * 1024 * 1024),
+            dir_offsets,
+            dir_table: FlatDirTable::new(524_288), // 2 MB, 0 String allocs
+            local_to_global: Vec::new(),
+        }
+    }
+
+    fn ingest(&mut self, items: &[WorkerItem], names: &str, local_dirs: &[String]) {
+        self.local_to_global.clear();
+        self.local_to_global.reserve(local_dirs.len());
+        for d in local_dirs {
+            let gid = self
+                .dir_table
+                .get_or_insert(d, &mut self.dirs_buf, &mut self.dir_offsets);
+            self.local_to_global.push(gid);
+        }
+
+        let mut name_pos = 0usize;
+        for item in items {
+            let nlen = item.name_len as usize;
+            let name_slice = &names[name_pos..name_pos + nlen];
+            name_pos += nlen;
+
+            let gid = self.local_to_global[item.local_dir_idx as usize];
+            if gid == u32::MAX {
+                continue;
+            }
+
+            if self
+                .name_chunks
+                .last()
+                .map_or(true, |c| c.len() + nlen > NAME_CHUNK_SIZE)
+            {
+                self.name_chunks
+                    .push(String::with_capacity(NAME_CHUNK_SIZE));
+            }
+            let chunk_idx = (self.name_chunks.len() - 1) as u32;
+            let chunk = self.name_chunks.last_mut().unwrap();
+            let in_chunk = chunk.len() as u32;
+            chunk.push_str(name_slice);
+            let name_offset = (chunk_idx << NAME_CHUNK_BITS) | in_chunk;
+
+            if self
+                .entry_chunks
+                .last()
+                .map_or(true, |c| c.len() >= ENTRY_CHUNK_CAP)
+            {
+                self.entry_chunks.push(Vec::with_capacity(ENTRY_CHUNK_CAP));
+            }
+            self.entry_chunks
+                .last_mut()
+                .unwrap()
+                .push(FileEntry::new_packed(
+                    item.size_packed,
+                    item.mtime,
+                    gid,
+                    name_offset,
+                    item.name_len,
+                    item.is_dir,
+                ));
+        }
+    }
+}
+
+struct WorkerItem {
+    size_packed: u32,
+    mtime: u32,
+    local_dir_idx: u32,
+    name_len: u8,
+    is_dir: bool,
+}
+
+#[derive(Default)]
 struct WorkerCollector {
-    items: Vec<(u64, u32, u16)>, // size, mtime, path_len
-    paths: String,
+    items: Vec<WorkerItem>,
+    names: String,
+    local_dirs: Vec<String>,
+    dir_map: HashMap<String, u32>,
+    last_dir: String,
+    last_dir_idx: u32,
+}
+
+impl WorkerCollector {
+    fn flush(&mut self, acc: &Mutex<IndexAccumulator>) {
+        if self.items.is_empty() {
+            return;
+        }
+        {
+            let mut guard = acc.lock().unwrap();
+            guard.ingest(&self.items, &self.names, &self.local_dirs);
+        }
+        self.items.clear();
+        self.names.clear();
+        self.local_dirs.clear();
+        self.dir_map.clear();
+        self.last_dir.clear();
+        self.last_dir_idx = 0;
+    }
 }
 
 struct ThreadWorker<'a> {
     collector: WorkerCollector,
-    target: &'a Mutex<Vec<WorkerCollector>>,
+    target: &'a Mutex<IndexAccumulator>,
 }
 
 impl<'a> Drop for ThreadWorker<'a> {
     fn drop(&mut self) {
-        let mut empty = WorkerCollector {
-            items: Vec::new(),
-            paths: String::new(),
-        };
-        std::mem::swap(&mut self.collector, &mut empty);
-        self.target.lock().unwrap().push(empty);
+        self.collector.flush(self.target);
     }
 }
 
@@ -202,11 +491,10 @@ fn build_index() -> FileIndex {
         let ignore_file_path = PathBuf::from(format!("{}/.config/fast-file-search/ignore", home));
         if ignore_file_path.exists() {
             builder.add_ignore(ignore_file_path);
-        } else {
-            let fd_ignore = PathBuf::from(format!("{}/.config/fd/ignore", home));
-            if fd_ignore.exists() {
-                builder.add_ignore(fd_ignore);
-            }
+        }
+        let fd_ignore = PathBuf::from(format!("{}/.config/fd/ignore", home));
+        if fd_ignore.exists() {
+            builder.add_ignore(fd_ignore);
         }
     }
 
@@ -217,16 +505,20 @@ fn build_index() -> FileIndex {
         )
     });
 
-    let collected: Mutex<Vec<WorkerCollector>> = Mutex::new(Vec::new());
+    let accumulator = Mutex::new(IndexAccumulator::new());
     let walker = builder.build_parallel();
 
     walker.run(|| {
         let mut worker = ThreadWorker {
             collector: WorkerCollector {
-                items: Vec::with_capacity(16384),
-                paths: String::with_capacity(1024 * 1024),
+                items: Vec::with_capacity(16_384),
+                names: String::with_capacity(512 * 1024),
+                local_dirs: Vec::with_capacity(2048),
+                dir_map: HashMap::with_capacity(2048),
+                last_dir: String::new(),
+                last_dir_idx: 0,
             },
-            target: &collected,
+            target: &accumulator,
         };
 
         Box::new(move |result| {
@@ -239,65 +531,108 @@ fn build_index() -> FileIndex {
                 Err(_) => return ignore::WalkState::Continue,
             };
 
+            let path_str = entry.path().to_string_lossy();
+            let Some(slash_idx) = path_str.rfind('/') else {
+                return ignore::WalkState::Continue;
+            };
+            let dir_str = &path_str[..slash_idx];
+            let name_str = &path_str[slash_idx + 1..];
+
+            if name_str.is_empty() || name_str.len() > u8::MAX as usize {
+                return ignore::WalkState::Continue;
+            }
+
             let mtime = meta
                 .modified()
                 .unwrap_or(UNIX_EPOCH)
                 .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as u32)
+                .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
                 .unwrap_or(0);
 
-            let path_str = entry.path().to_string_lossy();
-            let len = path_str.len().min(u16::MAX as usize) as u16;
+            let c = &mut worker.collector;
+            let local_dir_idx = if !c.local_dirs.is_empty() && dir_str == c.last_dir {
+                c.last_dir_idx
+            } else if let Some(&idx) = c.dir_map.get(dir_str) {
+                c.last_dir.clear();
+                c.last_dir.push_str(dir_str);
+                c.last_dir_idx = idx;
+                idx
+            } else {
+                let idx = c.local_dirs.len() as u32;
+                let owned = dir_str.to_string();
+                c.local_dirs.push(owned.clone());
+                c.dir_map.insert(owned.clone(), idx);
+                c.last_dir = owned;
+                c.last_dir_idx = idx;
+                idx
+            };
 
-            worker.collector.items.push((meta.len(), mtime, len));
-            worker.collector.paths.push_str(&path_str);
+            c.items.push(WorkerItem {
+                size_packed: pack_size(meta.len()),
+                mtime,
+                local_dir_idx,
+                name_len: name_str.len() as u8,
+                is_dir: meta.is_dir(),
+            });
+            c.names.push_str(name_str);
+
+            if c.items.len() >= 16_384 || c.names.len() >= 512 * 1024 {
+                c.flush(worker.target);
+            }
 
             ignore::WalkState::Continue
         })
     });
 
-    let batches = collected.into_inner().unwrap();
-    let total_entries: usize = batches.iter().map(|b| b.items.len()).sum();
-    let total_path_bytes: usize = batches.iter().map(|b| b.paths.len()).sum();
+    let mut acc = accumulator.into_inner().unwrap();
+    drop(acc.dir_table);
+    drop(acc.local_to_global);
 
-    let mut final_paths = String::with_capacity(total_path_bytes);
+    if let Some(last) = acc.name_chunks.last_mut() {
+        last.shrink_to_fit();
+    }
+    acc.name_chunks.shrink_to_fit();
+    acc.dirs_buf.shrink_to_fit();
+    acc.dir_offsets.shrink_to_fit();
+
+    let total_entries: usize = acc.entry_chunks.iter().map(|c| c.len()).sum();
     let mut final_entries = Vec::with_capacity(total_entries);
-
-    for batch in batches {
-        let base_offset = final_paths.len() as u32;
-        final_paths.push_str(&batch.paths);
-
-        let mut current_offset = base_offset;
-        for (size, mtime, len) in batch.items {
-            final_entries.push(FileEntry {
-                size,
-                mtime,
-                path_offset: current_offset,
-                path_len: len,
-            });
-            current_offset += len as u32;
-        }
+    for chunk in acc.entry_chunks {
+        final_entries.extend_from_slice(&chunk);
     }
 
     final_entries.par_sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime));
 
+    let name_bytes: usize = acc.name_chunks.iter().map(|c| c.len()).sum();
     eprintln!(
-        "Indexed {} entries ({} MB strings) in {:?}",
+        "Indexed {} entries ({} unique dirs, {} MB names + {} MB dirs) in {:?}",
         final_entries.len(),
-        final_paths.len() / (1024 * 1024),
+        acc.dir_offsets.len().saturating_sub(1),
+        name_bytes / (1024 * 1024),
+        acc.dirs_buf.len() / (1024 * 1024),
         start.elapsed()
     );
 
     FileIndex {
         entries: final_entries,
-        paths: final_paths,
+        name_chunks: acc.name_chunks,
+        dirs_buf: acc.dirs_buf,
+        dir_offsets: acc.dir_offsets,
     }
+}
+
+#[derive(Clone, Copy)]
+struct CachedMeta {
+    mtime: u64,
+    size: u64,
+    is_dir: bool,
 }
 
 struct FileSearchProvider {
     index: Arc<RwLock<FileIndex>>,
-    recent_meta: Mutex<HashMap<String, (u64, u64)>>,
+    recent_meta: Mutex<HashMap<String, CachedMeta>>,
     home: String,
+    home_slash: String,
 }
 
 #[interface(name = "org.gnome.Shell.SearchProvider2")]
@@ -315,7 +650,8 @@ impl FileSearchProvider {
         }
 
         let index = self.index.read().unwrap();
-        let home = &self.home;
+        let home = self.home.as_str();
+        let home_slash = self.home_slash.as_str();
         let first_term = clean_terms[0];
 
         #[derive(Default)]
@@ -324,6 +660,7 @@ impl FileSearchProvider {
             b1: Vec<usize>,
             b2: Vec<usize>,
             b3: Vec<usize>,
+            scratch: String,
         }
 
         let buckets = index
@@ -331,8 +668,8 @@ impl FileSearchProvider {
             .par_iter()
             .enumerate()
             .fold(Buckets::default, |mut acc, (idx, entry)| {
-                let path = index.get_path(entry);
-                let name = path.rsplit('/').next().unwrap_or(path);
+                let name = index.get_name(entry);
+                let dir = index.get_dir(entry);
 
                 if clean_terms.iter().all(|t| contains_ignore_case(name, t)) {
                     if name.len() >= first_term.len()
@@ -342,7 +679,7 @@ impl FileSearchProvider {
                         if acc.b0.len() < MAX_RESULTS {
                             acc.b0.push(idx);
                         }
-                    } else if !home.is_empty() && path.starts_with(home.as_str()) {
+                    } else if !home.is_empty() && (dir == home || dir.starts_with(home_slash)) {
                         if acc.b1.len() < MAX_RESULTS {
                             acc.b1.push(idx);
                         }
@@ -350,7 +687,7 @@ impl FileSearchProvider {
                         acc.b2.push(idx);
                     }
                 } else if acc.b3.len() < MAX_RESULTS
-                    && clean_terms.iter().all(|t| contains_ignore_case(path, t))
+                    && entry_matches_path(dir, name, &clean_terms, &mut acc.scratch)
                 {
                     acc.b3.push(idx);
                 }
@@ -393,8 +730,15 @@ impl FileSearchProvider {
         let mut ids = Vec::with_capacity(picked.len());
         for idx in picked {
             let e = &index.entries[idx];
-            let path = index.get_path(e).to_string();
-            cache.insert(path.clone(), (e.mtime as u64, e.size));
+            let path = index.get_full_path(e);
+            cache.insert(
+                path.clone(),
+                CachedMeta {
+                    mtime: e.mtime as u64,
+                    size: e.size(),
+                    is_dir: e.is_dir(),
+                },
+            );
             ids.push(path);
         }
         ids
@@ -451,15 +795,18 @@ impl FileSearchProvider {
                     .to_string();
                 let dir = p.parent().and_then(|d| d.to_str()).unwrap_or("");
 
-                let desc = if let Some(&(mtime, size)) = cache.get(&id) {
-                    format!(
-                        "{}  •  {}  •  {}",
-                        trunc_middle(dir, 50),
-                        format_size(size),
-                        get_pretty_date(mtime)
+                let (desc, is_dir) = if let Some(&m) = cache.get(&id) {
+                    (
+                        format!(
+                            "{}  •  {}  •  {}",
+                            trunc_middle(dir, 50),
+                            format_size(m.size),
+                            get_pretty_date(m.mtime)
+                        ),
+                        m.is_dir,
                     )
                 } else {
-                    trunc_middle(dir, 60)
+                    (trunc_middle(dir, 60), p.is_dir())
                 };
 
                 meta.insert(
@@ -472,7 +819,9 @@ impl FileSearchProvider {
                 );
                 meta.insert(
                     "gicon".to_string(),
-                    Variant::from(guess_gicon(&id)).try_to_owned().unwrap(),
+                    Variant::from(guess_gicon(&id, is_dir))
+                        .try_to_owned()
+                        .unwrap(),
                 );
                 meta
             })
@@ -489,104 +838,109 @@ impl FileSearchProvider {
 
     #[zbus(name = "LaunchSearch")]
     async fn launch_search(&self, terms: Vec<String>, _timestamp: u32) {
-        let clean_terms: Vec<&str> = terms
-            .iter()
-            .map(|t| t.trim())
-            .filter(|t| !t.is_empty())
-            .collect();
+        let index_arc = Arc::clone(&self.index);
 
-        let max_export = 50_000;
-        let mut matches = Vec::with_capacity(max_export);
-        {
-            let index = self.index.read().unwrap();
-            for e in index.entries.iter() {
-                let path = index.get_path(e);
-                if clean_terms.is_empty()
-                    || clean_terms.iter().all(|t| contains_ignore_case(path, t))
-                {
-                    matches.push((e.size, e.mtime as u64, path.to_string()));
-                    if matches.len() >= max_export {
-                        break;
+        let _ = tokio::task::spawn_blocking(move || {
+            let clean_terms: Vec<&str> = terms
+                .iter()
+                .map(|t| t.trim())
+                .filter(|t| !t.is_empty())
+                .collect();
+
+            let max_export = 50_000;
+            let mut matches = Vec::with_capacity(max_export);
+            {
+                let index = index_arc.read().unwrap();
+                let mut scratch = String::new();
+                for e in index.entries.iter() {
+                    let dir = index.get_dir(e);
+                    let name = index.get_name(e);
+                    if clean_terms.is_empty()
+                        || entry_matches_path(dir, name, &clean_terms, &mut scratch)
+                    {
+                        matches.push((
+                            e.size(),
+                            e.mtime as u64,
+                            e.is_dir(),
+                            dir.to_string(),
+                            name.to_string(),
+                        ));
+                        if matches.len() >= max_export {
+                            break;
+                        }
                     }
                 }
             }
-        }
 
-        let tmp_path = "/dev/shm/file_search_launch.tsv";
-        if let Ok(f) = File::create(tmp_path) {
-            let mut w = BufWriter::new(f);
-            for (size, mtime, path) in &matches {
-                let p = Path::new(&**path);
-                let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let dt: DateTime<Local> = DateTime::from(UNIX_EPOCH + Duration::from_secs(*mtime));
-                let date_str = dt.format("%Y-%m-%d %H:%M").to_string();
+            let tmp_path = "/dev/shm/file_search_launch.tsv";
+            if let Ok(f) = File::create(tmp_path) {
+                let mut w = BufWriter::new(f);
+                for (size, mtime, is_dir, dir, fname) in &matches {
+                    let dt: DateTime<Local> =
+                        DateTime::from(UNIX_EPOCH + Duration::from_secs(*mtime));
+                    let date_str = dt.format("%Y-%m-%d %H:%M").to_string();
 
-                // 1. Color-coded size badge
-                let size_color = if *size >= 1_073_741_824 {
-                    "\x1b[1;38;2;243;139;168m" // Pink / Red for >= 1GB
-                } else if *size >= 10_485_760 {
-                    "\x1b[38;2;250;179;135m" // Peach for >= 10MB
-                } else if *size >= 1_048_576 {
-                    "\x1b[38;2;249;226;175m" // Yellow for >= 1MB
-                } else {
-                    "\x1b[38;2;166;227;161m" // Mint Green for small files
-                };
-                let colored_size = format!("{}{:>7}\x1b[0m", size_color, format_size(*size));
+                    let size_color = if *size >= 1_073_741_824 {
+                        "\x1b[1;38;2;243;139;168m"
+                    } else if *size >= 10_485_760 {
+                        "\x1b[38;2;250;179;135m"
+                    } else if *size >= 1_048_576 {
+                        "\x1b[38;2;249;226;175m"
+                    } else {
+                        "\x1b[38;2;166;227;161m"
+                    };
+                    let colored_size = format!("{}{:>7}\x1b[0m", size_color, format_size(*size));
+                    let colored_date = format!("\x1b[38;2;137;180;250m{}\x1b[0m", date_str);
 
-                // 2. Soft sky-blue timestamp
-                let colored_date = format!("\x1b[38;2;137;180;250m{}\x1b[0m", date_str);
+                    let ext = Path::new(fname.as_str())
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let name_color = if *is_dir {
+                        "\x1b[1;38;2;137;220;235m"
+                    } else {
+                        match ext.as_str() {
+                            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => {
+                                "\x1b[1;38;2;245;194;231m"
+                            }
+                            "mp4" | "mkv" | "webm" | "avi" | "mov" | "mp3" | "flac" | "wav" => {
+                                "\x1b[1;38;2;203;166;247m"
+                            }
+                            "pdf" | "doc" | "docx" | "epub" => "\x1b[1;38;2;250;179;135m",
+                            "zip" | "tar" | "gz" | "xz" | "zst" | "7z" => {
+                                "\x1b[1;38;2;235;160;172m"
+                            }
+                            "rs" | "py" | "sh" | "c" | "cpp" | "js" | "ts" | "toml" | "json" => {
+                                "\x1b[1;38;2;166;227;161m"
+                            }
+                            _ => "\x1b[1;38;2;205;214;244m",
+                        }
+                    };
 
-                // 3. Dimmed directory path + color-coded bold filename
-                let (dir_part, name_part) = match path.rfind('/') {
-                    Some(idx) => (&path[..=idx], &path[idx + 1..]),
-                    None => ("", path.as_str()),
-                };
+                    let colored_path = format!(
+                        "\x1b[38;2;108;112;134m{}/\x1b[0m{}{}\x1b[0m",
+                        dir, name_color, fname
+                    );
 
-                let ext = p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let name_color = if p.is_dir() {
-                    "\x1b[1;38;2;137;220;235m" // Cyan bold for dirs
-                } else {
-                    match ext.as_str() {
-                        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => {
-                            "\x1b[1;38;2;245;194;231m"
-                        } // Flamingo Pink
-                        "mp4" | "mkv" | "webm" | "avi" | "mov" | "mp3" | "flac" | "wav" => {
-                            "\x1b[1;38;2;203;166;247m"
-                        } // Mauve
-                        "pdf" | "doc" | "docx" | "epub" => "\x1b[1;38;2;250;179;135m", // Peach
-                        "zip" | "tar" | "gz" | "xz" | "zst" | "7z" => "\x1b[1;38;2;235;160;172m", // Coral Red
-                        "rs" | "py" | "sh" | "c" | "cpp" | "js" | "ts" | "toml" | "json" => {
-                            "\x1b[1;38;2;166;227;161m"
-                        } // Mint Green
-                        _ => "\x1b[1;38;2;205;214;244m", // Crisp Off-White
-                    }
-                };
-
-                let colored_path = format!(
-                    "\x1b[38;2;108;112;134m{}\x1b[0m{}{}\x1b[0m",
-                    dir_part, name_color, name_part
-                );
-
-                // TSV Columns:
-                // $1: raw_size | $2: raw_mtime | $3: raw_fname | $4: colored_size | $5: colored_date | $6: colored_path | $7: raw_path
-                let _ = writeln!(
-                    w,
-                    "{size}\t{mtime}\t{fname}\t{colored_size}\t{colored_date}\t{colored_path}\t{path}"
-                );
+                    // TSV Columns:
+                    // $1: raw_size | $2: raw_mtime | $3: raw_fname | $4: colored_size | $5: colored_date | $6: colored_path | $7: raw_path
+                    let _ = writeln!(
+                        w,
+                        "{size}\t{mtime}\t{fname}\t{colored_size}\t{colored_date}\t{colored_path}\t{dir}/{fname}"
+                    );
+                }
+                let _ = w.flush();
             }
-            let _ = w.flush();
-        }
 
-        if let Some((term, term_args)) = find_terminal() {
-            let mut cmd = Command::new(term);
-            cmd.args(term_args);
-            cmd.args(["fast-file-search-fzf", tmp_path]);
-            let _ = cmd.spawn();
-        }
+            if let Some((term, term_args)) = find_terminal() {
+                let mut cmd = Command::new(term);
+                cmd.args(term_args);
+                cmd.args(["fast-file-search-fzf", tmp_path]);
+                let _ = cmd.spawn();
+            }
+        })
+        .await;
     }
 }
 
@@ -608,6 +962,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let index = Arc::new(RwLock::new(FileIndex::default()));
+    let home = std::env::var("HOME").unwrap_or_default();
+    let home_slash = if home.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", home.trim_end_matches('/'))
+    };
 
     let conn = Connection::session().await?;
     conn.object_server()
@@ -616,7 +976,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             FileSearchProvider {
                 index: Arc::clone(&index),
                 recent_meta: Mutex::new(HashMap::new()),
-                home: std::env::var("HOME").unwrap_or_default(),
+                home,
+                home_slash,
             },
         )
         .await?;
@@ -641,7 +1002,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut guard = refresh_index.write().unwrap();
                     *guard = new_data;
                 }
-                // Force glibc to return unused arena memory back to the OS
                 unsafe {
                     malloc_trim(0);
                 }

@@ -4,6 +4,7 @@ After=graphical-session.target
 PartOf=graphical-session.target
 
 [Service]
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=/usr/local/bin/file-search-provider
 Restart=on-failure
 
