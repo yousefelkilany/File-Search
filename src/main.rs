@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
@@ -16,6 +16,7 @@ use zbus::{OwnedVariant, Variant};
 const MAX_RESULTS: usize = 100;
 const NO_RESULTS_ID: &str = "__NO_RESULTS__";
 const MAX_UNIQUE_DIRS: usize = 0x007F_FFFF; // 23 bits (8,388,607)
+const CACHE_MAGIC: &[u8; 8] = b"FFSX0001";
 
 const NAME_CHUNK_BITS: u32 = 22; // 4 MiB per chunk
 const NAME_CHUNK_SIZE: usize = 1 << NAME_CHUNK_BITS;
@@ -945,6 +946,154 @@ impl FileSearchProvider {
     }
 }
 
+fn cache_file_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("fast-file-search/index.zst"));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join(".cache/fast-file-search/index.zst"))
+}
+
+fn save_index_cache(index: &FileIndex) -> std::io::Result<()> {
+    let Some(path) = cache_file_path() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = path.with_extension("zst.tmp");
+    let file = File::create(&tmp_path)?;
+    let mut enc = zstd::stream::Encoder::new(BufWriter::new(file), 3)?;
+
+    enc.write_all(CACHE_MAGIC)?;
+    enc.write_all(&(index.entries.len() as u64).to_le_bytes())?;
+    enc.write_all(&(index.name_chunks.len() as u32).to_le_bytes())?;
+    enc.write_all(&(index.dirs_buf.len() as u64).to_le_bytes())?;
+    enc.write_all(&(index.dir_offsets.len() as u64).to_le_bytes())?;
+
+    for e in &index.entries {
+        enc.write_all(&e.size_packed.to_le_bytes())?;
+        enc.write_all(&e.mtime.to_le_bytes())?;
+        enc.write_all(&e.name_offset.to_le_bytes())?;
+        enc.write_all(&e.meta_bits.to_le_bytes())?;
+    }
+
+    for chunk in &index.name_chunks {
+        enc.write_all(&(chunk.len() as u32).to_le_bytes())?;
+        enc.write_all(chunk.as_bytes())?;
+    }
+
+    enc.write_all(index.dirs_buf.as_bytes())?;
+    for &off in &index.dir_offsets {
+        enc.write_all(&off.to_le_bytes())?;
+    }
+
+    let writer = enc.finish()?;
+    writer.into_inner()?.sync_all()?;
+    std::fs::rename(tmp_path, path)?;
+    Ok(())
+}
+
+fn read_u32_le<R: Read>(r: &mut R) -> std::io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u64_le<R: Read>(r: &mut R) -> std::io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn load_index_cache() -> Option<FileIndex> {
+    let start = Instant::now();
+    let path = cache_file_path()?;
+    let file = File::open(&path).ok()?;
+    let mut dec = zstd::stream::Decoder::new(BufReader::new(file)).ok()?;
+
+    let mut magic = [0u8; 8];
+    dec.read_exact(&mut magic).ok()?;
+    if &magic != CACHE_MAGIC {
+        return None;
+    }
+
+    let entries_len = read_u64_le(&mut dec).ok()? as usize;
+    let chunks_len = read_u32_le(&mut dec).ok()? as usize;
+    let dirs_buf_len = read_u64_le(&mut dec).ok()? as usize;
+    let dir_offsets_len = read_u64_le(&mut dec).ok()? as usize;
+
+    if entries_len > 50_000_000 || dirs_buf_len > 1_073_741_824 || dir_offsets_len == 0 {
+        return None;
+    }
+
+    let mut entries = Vec::with_capacity(entries_len);
+    for _ in 0..entries_len {
+        entries.push(FileEntry {
+            size_packed: read_u32_le(&mut dec).ok()?,
+            mtime: read_u32_le(&mut dec).ok()?,
+            name_offset: read_u32_le(&mut dec).ok()?,
+            meta_bits: read_u32_le(&mut dec).ok()?,
+        });
+    }
+
+    let mut name_chunks = Vec::with_capacity(chunks_len);
+    for _ in 0..chunks_len {
+        let len = read_u32_le(&mut dec).ok()? as usize;
+        if len > NAME_CHUNK_SIZE {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        dec.read_exact(&mut buf).ok()?;
+        name_chunks.push(String::from_utf8(buf).ok()?);
+    }
+
+    let mut dirs_raw = vec![0u8; dirs_buf_len];
+    dec.read_exact(&mut dirs_raw).ok()?;
+    let dirs_buf = String::from_utf8(dirs_raw).ok()?;
+
+    let mut dir_offsets = Vec::with_capacity(dir_offsets_len);
+    let mut prev_off = 0u32;
+    for _ in 0..dir_offsets_len {
+        let off = read_u32_le(&mut dec).ok()?;
+        if off < prev_off || off as usize > dirs_buf.len() {
+            return None;
+        }
+        prev_off = off;
+        dir_offsets.push(off);
+    }
+
+    let num_dirs = dir_offsets.len() - 1;
+    for e in &entries {
+        if e.dir_idx() >= num_dirs {
+            return None;
+        }
+        let cidx = (e.name_offset >> NAME_CHUNK_BITS) as usize;
+        let start_off = (e.name_offset & NAME_CHUNK_MASK) as usize;
+        let end_off = start_off + e.name_len();
+        if cidx >= name_chunks.len() || end_off > name_chunks[cidx].len() {
+            return None;
+        }
+    }
+
+    eprintln!(
+        "Loaded {} cached entries from {:?} in {:?}",
+        entries.len(),
+        path,
+        start.elapsed()
+    );
+
+    Some(FileIndex {
+        entries,
+        name_chunks,
+        dirs_buf,
+        dir_offsets,
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--launch") {
@@ -998,8 +1147,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let refresh_index = Arc::clone(&index);
     tokio::spawn(async move {
+        let loaded_from_disk =
+            if let Ok(Some(cached)) = tokio::task::spawn_blocking(load_index_cache).await {
+                {
+                    let mut guard = refresh_index.write().unwrap();
+                    *guard = cached;
+                }
+                unsafe {
+                    malloc_trim(0);
+                }
+                true
+            } else {
+                false
+            };
+
+        if loaded_from_disk {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
+
         loop {
-            if let Ok(new_data) = tokio::task::spawn_blocking(build_index).await {
+            if let Ok(new_data) = tokio::task::spawn_blocking(|| {
+                let idx = build_index();
+                if let Err(e) = save_index_cache(&idx) {
+                    eprintln!("Failed to save index cache: {e}");
+                }
+                idx
+            })
+            .await
+            {
                 {
                     let mut guard = refresh_index.write().unwrap();
                     *guard = new_data;
