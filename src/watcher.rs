@@ -56,7 +56,27 @@ impl LiveDelta {
         false
     }
 
-    pub fn record_upsert(&mut self, path: String, size: u64, mtime: u32, is_dir: bool) {
+    fn adjust_ancestors(&mut self, path: &str, delta_bytes: i128) {
+        if delta_bytes == 0 || self.added.is_empty() {
+            return;
+        }
+        for (idx, _) in path.match_indices('/') {
+            if idx == 0 {
+                continue;
+            }
+            if let Some(entry) = self.added.get_mut(&path[..idx]) {
+                if entry.is_dir {
+                    if delta_bytes > 0 {
+                        entry.size = entry.size.saturating_add(delta_bytes as u64);
+                    } else {
+                        entry.size = entry.size.saturating_sub((-delta_bytes) as u64);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn record_upsert_exact(&mut self, path: String, size: u64, mtime: u32, is_dir: bool) {
         self.seq += 1;
         let seq = self.seq;
         self.removed.remove(&path);
@@ -71,18 +91,52 @@ impl LiveDelta {
         );
     }
 
+    pub fn record_upsert(&mut self, path: String, size: u64, mtime: u32, is_dir: bool) {
+        let delta_bytes = if !is_dir {
+            let old_size = self
+                .added
+                .get(&path)
+                .filter(|e| !e.is_dir)
+                .map_or(0, |e| e.size);
+            size as i128 - old_size as i128
+        } else {
+            0
+        };
+
+        self.record_upsert_exact(path.clone(), size, mtime, is_dir);
+        if delta_bytes != 0 {
+            self.adjust_ancestors(&path, delta_bytes);
+        }
+    }
+
     pub fn record_remove(&mut self, path: String, treat_as_dir: bool) {
         self.seq += 1;
         let seq = self.seq;
-        let was_dir = treat_as_dir || self.added.get(&path).map(|e| e.is_dir).unwrap_or(false);
-        self.added.remove(&path);
+        let removed_entry = self.added.remove(&path);
+        let was_in_added = removed_entry.is_some();
+        let was_dir = treat_as_dir || removed_entry.as_ref().map_or(false, |e| e.is_dir);
 
+        let mut removed_bytes: u64 = removed_entry.as_ref().map_or(0, |e| e.size);
         let mut has_children = false;
+
         if !self.added.is_empty() {
             let dir_prefix = format!("{path}/");
             let before = self.added.len();
-            self.added.retain(|k, _| !k.starts_with(&dir_prefix));
+            self.added.retain(|k, entry| {
+                if k.starts_with(&dir_prefix) {
+                    if !was_in_added && !entry.is_dir {
+                        removed_bytes = removed_bytes.saturating_add(entry.size);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
             has_children = self.added.len() < before;
+        }
+
+        if removed_bytes > 0 {
+            self.adjust_ancestors(&path, -(removed_bytes as i128));
         }
         if was_dir || has_children {
             self.removed_dirs.insert(path.clone(), seq);
@@ -364,71 +418,108 @@ impl WatchManager {
         false
     }
 
-    fn watch_new_subtree(&mut self, dir: &Path) -> Vec<(String, u64, u32, bool)> {
-        let cur_depth = depth_from_roots(dir, &self.roots).unwrap_or(0);
-        let within_limit = self.max_depth.map_or(true, |md| cur_depth <= md);
-        if !within_limit {
-            if let Ok(meta) = fs::symlink_metadata(dir) {
-                let mtime = meta
+    fn collect_and_watch_recursive(
+        &mut self,
+        dir: &Path,
+        cur_depth: usize,
+        discovered: &mut Vec<(String, u64, u32, bool)>,
+    ) {
+        let within_watch_limit = self.max_depth.map_or(true, |md| cur_depth <= md);
+        if within_watch_limit && !self.watched_dirs.contains(dir) {
+            if self.watcher.watch(dir, RecursiveMode::NonRecursive).is_ok() {
+                self.watched_dirs.insert(dir.to_path_buf());
+            }
+        }
+
+        let Ok(meta) = fs::symlink_metadata(dir) else {
+            return;
+        };
+        let mtime = meta
+            .modified()
+            .unwrap_or(UNIX_EPOCH)
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
+            .unwrap_or(0);
+        discovered.push((dir.to_string_lossy().into_owned(), 0, mtime, true));
+
+        // Still inspect direct children of a max_depth directory, then stop descending
+        if !within_watch_limit {
+            return;
+        }
+
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(cmeta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let is_dir = cmeta.is_dir();
+            if self.is_ignored(&path, is_dir) {
+                continue;
+            }
+            if is_dir {
+                let next_depth = depth_from_roots(&path, &self.roots).unwrap_or(cur_depth + 1);
+                self.collect_and_watch_recursive(&path, next_depth, discovered);
+            } else {
+                let cmtime = cmeta
                     .modified()
                     .unwrap_or(UNIX_EPOCH)
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
                     .unwrap_or(0);
-                return vec![(dir.to_string_lossy().into_owned(), meta.len(), mtime, true)];
+                discovered.push((
+                    path.to_string_lossy().into_owned(),
+                    cmeta.len(),
+                    cmtime,
+                    false,
+                ));
             }
-            return Vec::new();
         }
+    }
 
-        // Watch root of the new subtree before walking so fast child creates aren't missed
-        if !self.watched_dirs.contains(dir)
-            && self.watcher.watch(dir, RecursiveMode::NonRecursive).is_ok()
-        {
-            self.watched_dirs.insert(dir.to_path_buf());
-        }
-
-        let walk_depth = self
-            .max_depth
-            .map(|md| md.saturating_sub(cur_depth).saturating_add(1));
+    fn watch_new_subtree(&mut self, dir: &Path) -> Vec<(String, u64, u32, bool)> {
+        let cur_depth = depth_from_roots(dir, &self.roots).unwrap_or(0);
         let mut discovered = Vec::new();
-        let wb = make_walk_builder(
-            dir,
-            self.roots.clone(),
-            self.excludes.clone(),
-            walk_depth,
-            self.index_cfg.clone(),
-        );
+        self.collect_and_watch_recursive(dir, cur_depth, &mut discovered);
 
-        for result in wb.build() {
-            let Ok(entry) = result else { continue };
-            let Ok(meta) = entry.metadata() else { continue };
-            let is_dir = meta.is_dir();
-            let path = entry.path().to_path_buf();
-            let mtime = meta
-                .modified()
-                .unwrap_or(UNIX_EPOCH)
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
-                .unwrap_or(0);
+        // Bottom-up sum of discovered files into discovered directories
+        let mut dir_totals: HashMap<String, u64> = discovered
+            .iter()
+            .filter(|(_, _, _, is_dir)| *is_dir)
+            .map(|(p, _, _, _)| (p.clone(), 0u64))
+            .collect();
 
-            if is_dir && !self.watched_dirs.contains(&path) {
-                let entry_depth = depth_from_roots(&path, &self.roots).unwrap_or(cur_depth);
-                if self.max_depth.map_or(true, |md| entry_depth <= md)
-                    && self
-                        .watcher
-                        .watch(&path, RecursiveMode::NonRecursive)
-                        .is_ok()
-                {
-                    self.watched_dirs.insert(path.clone());
+        if !dir_totals.is_empty() {
+            for (p, sz, _, is_dir) in &discovered {
+                if *is_dir {
+                    continue;
+                }
+                let mut cur = p.as_str();
+                while let Some(slash) = cur.rfind('/') {
+                    if slash == 0 {
+                        break;
+                    }
+                    let parent = &cur[..slash];
+                    if let Some(total) = dir_totals.get_mut(parent) {
+                        *total = total.saturating_add(*sz);
+                        cur = parent;
+                    } else {
+                        break;
+                    }
                 }
             }
-            discovered.push((
-                path.to_string_lossy().into_owned(),
-                meta.len(),
-                mtime,
-                is_dir,
-            ));
+
+            for (p, sz, _, is_dir) in &mut discovered {
+                if *is_dir {
+                    if let Some(&total) = dir_totals.get(p) {
+                        *sz = total;
+                    }
+                }
+            }
         }
+
         self.sync_active_count();
         discovered
     }
@@ -547,9 +638,23 @@ fn handle_upsert(
             }
             mgr.watch_new_subtree(path)
         };
+        if entries.is_empty() {
+            return;
+        }
+        let dir_key = path.to_string_lossy();
         let mut d = delta.write().unwrap();
+        let prev_root_size = d.added.get(dir_key.as_ref()).map_or(0, |e| e.size);
+        let new_root_size = entries
+            .iter()
+            .find(|(p, _, _, is_d)| *is_d && p == dir_key.as_ref())
+            .map_or(0, |(_, sz, _, _)| *sz);
+
         for (p, size, mtime, entry_is_dir) in entries {
-            d.record_upsert(p, size, mtime, entry_is_dir);
+            d.record_upsert_exact(p, size, mtime, entry_is_dir);
+        }
+        let net_delta = new_root_size as i128 - prev_root_size as i128;
+        if net_delta != 0 {
+            d.adjust_ancestors(dir_key.as_ref(), net_delta);
         }
     } else {
         {
@@ -968,6 +1073,54 @@ mod tests {
             let d = delta.read().unwrap();
             !d.added.contains_key(inner.to_str().unwrap())
                 && d.is_shadowed_or_removed(inner.to_str().unwrap())
+        });
+
+        drop(mgr);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_delta_tracks_directory_content_sizes_across_writes_and_deletes() {
+        let mut delta = LiveDelta::default();
+        delta.record_upsert("/home/u/dl/bundle".into(), 0, 100, true);
+        delta.record_upsert("/home/u/dl/bundle/part1.bin".into(), 400, 101, false);
+        delta.record_upsert("/home/u/dl/bundle/part1.bin".into(), 900, 102, false);
+        delta.record_upsert("/home/u/dl/bundle/part2.bin".into(), 100, 103, false);
+
+        assert_eq!(delta.added["/home/u/dl/bundle"].size, 1000);
+
+        delta.record_remove("/home/u/dl/bundle/part2.bin".into(), false);
+        assert_eq!(delta.added["/home/u/dl/bundle"].size, 900);
+    }
+
+    #[test]
+    fn inotify_updates_new_directory_size_after_writing_child_files() {
+        let root = unique_temp_dir("dirsize_inotify");
+        let delta = Arc::new(RwLock::new(LiveDelta::default()));
+        let mut app_cfg = AppConfig::default();
+        app_cfg.watchers = WatchConfig {
+            paths: vec![root.to_string_lossy().into_owned()],
+            excludes: Vec::new(),
+            max_depth: Some(3),
+            apply_batch_size: 256,
+            debounce_ms: 50,
+        };
+        let (mgr, _status) =
+            start_watcher_with_options(Arc::clone(&delta), Arc::new(RwLock::new(app_cfg)), false);
+
+        let bundle = root.join("bundle");
+        let inner_dir = bundle.join("inner");
+        fs::create_dir_all(&inner_dir).unwrap();
+        fs::write(inner_dir.join("payload.bin"), vec![0u8; 2048]).unwrap();
+
+        wait_until(|| {
+            let d = delta.read().unwrap();
+            d.added
+                .get(bundle.to_str().unwrap())
+                .map_or(false, |e| e.is_dir && e.size == 2048)
+                && d.added
+                    .get(inner_dir.to_str().unwrap())
+                    .map_or(false, |e| e.is_dir && e.size == 2048)
         });
 
         drop(mgr);

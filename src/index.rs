@@ -467,6 +467,22 @@ impl FlatDirTable {
         }
     }
 
+    fn find(&self, dir: &str, dirs_buf: &str, dir_offsets: &[u32]) -> Option<u32> {
+        let mut pos = Self::hash_bytes(dir.as_bytes()) & self.mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot == 0 {
+                return None;
+            }
+            let id = (slot - 1) as usize;
+            let existing = &dirs_buf[dir_offsets[id] as usize..dir_offsets[id + 1] as usize];
+            if existing == dir {
+                return Some(id as u32);
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+
     #[inline]
     fn hash_bytes(bytes: &[u8]) -> usize {
         let mut h: u64 = 0xcbf29ce484222325;
@@ -783,6 +799,77 @@ pub fn build_index(cfg: &IndexConfig) -> FileIndex {
     });
 
     let mut acc = accumulator.into_inner().unwrap();
+
+    // Compute recursive content sizes for all directories before dropping dir_table
+    let num_dirs = acc.dir_offsets.len().saturating_sub(1);
+    if num_dirs > 0 {
+        let mut dir_sizes = vec![0u64; num_dirs];
+
+        // 1. Sum direct file sizes into each file's parent dir_idx
+        for chunk in &acc.entry_chunks {
+            for e in chunk {
+                if !e.is_dir() {
+                    let d_idx = e.dir_idx();
+                    dir_sizes[d_idx] = dir_sizes[d_idx].saturating_add(e.size());
+                }
+            }
+        }
+
+        // 2. Propagate child directory sizes up to parents (deepest -> shallowest)
+        let mut order: Vec<u32> = (0..num_dirs as u32).collect();
+        order.par_sort_unstable_by(|&a, &b| {
+            let la = acc.dir_offsets[a as usize + 1] - acc.dir_offsets[a as usize];
+            let lb = acc.dir_offsets[b as usize + 1] - acc.dir_offsets[b as usize];
+            lb.cmp(&la)
+        });
+
+        for d_id in order {
+            let sz = dir_sizes[d_id as usize];
+            if sz == 0 {
+                continue;
+            }
+            let d_str = &acc.dirs_buf[acc.dir_offsets[d_id as usize] as usize
+                ..acc.dir_offsets[d_id as usize + 1] as usize];
+            let Some(slash_idx) = d_str.rfind('/') else {
+                continue;
+            };
+            let parent_str = &d_str[..slash_idx];
+            if let Some(p_id) = acc
+                .dir_table
+                .find(parent_str, &acc.dirs_buf, &acc.dir_offsets)
+            {
+                dir_sizes[p_id as usize] = dir_sizes[p_id as usize].saturating_add(sz);
+            }
+        }
+
+        // 3. Write recursive content sizes back into directory entries (0 for empty dirs)
+        let mut path_scratch = String::new();
+        for chunk in &mut acc.entry_chunks {
+            for e in chunk {
+                if e.is_dir() {
+                    let d_idx = e.dir_idx();
+                    let parent_dir = &acc.dirs_buf
+                        [acc.dir_offsets[d_idx] as usize..acc.dir_offsets[d_idx + 1] as usize];
+                    let chunk_idx = (e.name_offset >> NAME_CHUNK_BITS) as usize;
+                    let start = (e.name_offset & NAME_CHUNK_MASK) as usize;
+                    let name = &acc.name_chunks[chunk_idx][start..start + e.name_len()];
+
+                    path_scratch.clear();
+                    path_scratch.reserve(parent_dir.len() + 1 + name.len());
+                    path_scratch.push_str(parent_dir);
+                    path_scratch.push('/');
+                    path_scratch.push_str(name);
+
+                    let total = acc
+                        .dir_table
+                        .find(&path_scratch, &acc.dirs_buf, &acc.dir_offsets)
+                        .map_or(0, |id| dir_sizes[id as usize]);
+                    e.size_packed = pack_size(total);
+                }
+            }
+        }
+    }
+
     drop(acc.dir_table);
     drop(acc.local_to_global);
 
@@ -1047,5 +1134,42 @@ mod tests {
         assert!(idx
             .get_name(&idx.entries[1])
             .starts_with(&format!("f_{:05}_", count - 1)));
+    }
+
+    #[test]
+    fn build_index_computes_recursive_directory_sizes_and_zero_for_empty() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ffs_dir_size_{}_{}", std::process::id(), nanos));
+        let sub = root.join("sub");
+        let deep = sub.join("deep");
+        let empty = root.join("empty");
+        fs::create_dir_all(&deep).unwrap();
+        fs::create_dir_all(&empty).unwrap();
+        fs::write(root.join("top.bin"), vec![0u8; 100]).unwrap();
+        fs::write(deep.join("nested.bin"), vec![0u8; 250]).unwrap();
+
+        let mut cfg = IndexConfig::default();
+        cfg.scan_roots = vec![root.to_string_lossy().into_owned()];
+        cfg.skip_paths.clear();
+
+        let idx = build_index(&cfg);
+        let size_of = |target: &std::path::Path| -> u64 {
+            idx.entries
+                .iter()
+                .find(|e| idx.get_full_path(e) == target.to_string_lossy())
+                .map(|e| e.size())
+                .expect("entry missing from index")
+        };
+
+        assert_eq!(size_of(&deep), 250);
+        assert_eq!(size_of(&sub), 250);
+        assert_eq!(size_of(&root), 350);
+        assert_eq!(size_of(&empty), 0);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
