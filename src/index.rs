@@ -1,15 +1,16 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 
+use crate::config::IndexConfig;
 use crate::format::{pack_size, unpack_size};
-use crate::watcher::{is_junk_dir_name, LiveDelta};
+use crate::watcher::LiveDelta;
 
-pub const MAX_RESULTS: usize = 100;
 const MAX_UNIQUE_DIRS: usize = 0x007F_FFFF; // 23 bits (8,388,607)
 
 pub const NAME_CHUNK_BITS: u32 = 22; // 4 MiB per chunk
@@ -119,25 +120,103 @@ pub struct SearchHit {
     pub is_dir: bool,
 }
 
+pub struct PreparedTerm {
+    lower_ascii: Vec<u8>,
+    lower_utf8: Option<String>,
+    pub has_slash: bool,
+}
+
+impl PreparedTerm {
+    pub fn new(raw: &str) -> Self {
+        let has_slash = raw.contains('/');
+        if raw.is_ascii() {
+            let lower_ascii = raw.bytes().map(|b| b.to_ascii_lowercase()).collect();
+            Self {
+                lower_ascii,
+                lower_utf8: None,
+                has_slash,
+            }
+        } else {
+            Self {
+                lower_ascii: Vec::new(),
+                lower_utf8: Some(raw.to_lowercase()),
+                has_slash,
+            }
+        }
+    }
+}
+
+pub fn prepare_terms(terms: &[&str]) -> Vec<PreparedTerm> {
+    terms.iter().map(|t| PreparedTerm::new(t)).collect()
+}
+
 #[inline]
-pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+pub fn contains_prepared(haystack: &str, term: &PreparedTerm) -> bool {
+    if let Some(ref lower_q) = term.lower_utf8 {
+        if haystack.is_ascii() {
+            return false;
+        }
+        return haystack.to_lowercase().contains(lower_q);
+    }
+
     let h = haystack.as_bytes();
-    let n = needle.as_bytes();
+    let n = &term.lower_ascii;
     if n.is_empty() {
         return true;
     }
     if n.len() > h.len() {
         return false;
     }
-    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    let first = n[0];
+    if n.len() == 1 {
+        return if first.is_ascii_lowercase() {
+            let upper = first - 32;
+            h.iter().any(|&b| b == first || b == upper)
+        } else {
+            h.contains(&first)
+        };
+    }
+
+    let last = h.len() - n.len();
+    if first.is_ascii_lowercase() {
+        let upper = first - 32;
+        for i in 0..=last {
+            let b = h[i];
+            if (b == first || b == upper) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+        }
+        false
+    } else {
+        for i in 0..=last {
+            if h[i] == first && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[inline]
-pub fn entry_matches_path(dir: &str, name: &str, terms: &[&str], scratch: &mut String) -> bool {
-    if terms.iter().all(|t| !t.contains('/')) {
+pub fn starts_with_prepared(name: &str, term: &PreparedTerm) -> bool {
+    if let Some(ref lower_q) = term.lower_utf8 {
+        return !name.is_ascii() && name.to_lowercase().starts_with(lower_q);
+    }
+    let n = &term.lower_ascii;
+    name.len() >= n.len() && name.as_bytes()[..n.len()].eq_ignore_ascii_case(n)
+}
+
+#[inline]
+pub fn entry_matches_prepared(
+    dir: &str,
+    name: &str,
+    terms: &[PreparedTerm],
+    scratch: &mut String,
+) -> bool {
+    if terms.iter().all(|t| !t.has_slash) {
         return terms
             .iter()
-            .all(|t| contains_ignore_case(name, t) || contains_ignore_case(dir, t));
+            .all(|t| contains_prepared(name, t) || contains_prepared(dir, t));
     }
 
     scratch.clear();
@@ -145,7 +224,30 @@ pub fn entry_matches_path(dir: &str, name: &str, terms: &[&str], scratch: &mut S
     scratch.push_str(dir);
     scratch.push('/');
     scratch.push_str(name);
-    terms.iter().all(|t| contains_ignore_case(scratch, t))
+    terms.iter().all(|t| contains_prepared(scratch, t))
+}
+
+#[inline]
+fn dir_matches_term_cached(
+    dir_idx: usize,
+    dir: &str,
+    term_idx: usize,
+    term: &PreparedTerm,
+    dir_mask: &[AtomicU32],
+) -> bool {
+    if term_idx >= 16 || dir_idx >= dir_mask.len() {
+        return contains_prepared(dir, term);
+    }
+    let known_bit = 1u32 << (term_idx * 2);
+    let match_bit = 1u32 << (term_idx * 2 + 1);
+    let cur = dir_mask[dir_idx].load(Ordering::Relaxed);
+    if (cur & known_bit) != 0 {
+        return (cur & match_bit) != 0;
+    }
+    let matched = contains_prepared(dir, term);
+    let bits = known_bit | if matched { match_bit } else { 0 };
+    dir_mask[dir_idx].fetch_or(bits, Ordering::Relaxed);
+    matched
 }
 
 pub fn search_top_matches(
@@ -160,7 +262,9 @@ pub fn search_top_matches(
         return Vec::new();
     }
 
-    let first_term = terms[0];
+    let prepared = prepare_terms(terms);
+    let first_term = &prepared[0];
+    let has_any_slash = prepared.iter().any(|t| t.has_slash);
     let has_delta = !delta.is_empty();
 
     // 1. Collect matching entries from LiveDelta into the 4 priority buckets
@@ -174,18 +278,15 @@ pub fn search_top_matches(
             let dir = &path[..slash_idx];
             let name = &path[slash_idx + 1..];
 
-            if terms.iter().all(|t| contains_ignore_case(name, t)) {
-                if name.len() >= first_term.len()
-                    && name.as_bytes()[..first_term.len()]
-                        .eq_ignore_ascii_case(first_term.as_bytes())
-                {
+            if prepared.iter().all(|t| contains_prepared(name, t)) {
+                if starts_with_prepared(name, first_term) {
                     d_buckets[0].push((entry.mtime, path.as_str(), entry.size, entry.is_dir));
                 } else if !home.is_empty() && (dir == home || dir.starts_with(home_slash)) {
                     d_buckets[1].push((entry.mtime, path.as_str(), entry.size, entry.is_dir));
                 } else {
                     d_buckets[2].push((entry.mtime, path.as_str(), entry.size, entry.is_dir));
                 }
-            } else if entry_matches_path(dir, name, terms, &mut scratch) {
+            } else if entry_matches_prepared(dir, name, &prepared, &mut scratch) {
                 d_buckets[3].push((entry.mtime, path.as_str(), entry.size, entry.is_dir));
             }
         }
@@ -205,20 +306,49 @@ pub fn search_top_matches(
         scratch: String,
     }
 
+    let dir_mask: Vec<AtomicU32> = if has_any_slash {
+        Vec::new()
+    } else {
+        (0..index.unique_dirs_count())
+            .map(|_| AtomicU32::new(0))
+            .collect()
+    };
+
     let buckets = index
         .entries
         .par_iter()
         .enumerate()
         .fold(Buckets::default, |mut acc, (idx, entry)| {
+            if acc.b0.len() >= limit
+                && acc.b1.len() >= limit
+                && acc.b2.len() >= limit
+                && acc.b3.len() >= limit
+            {
+                return acc;
+            }
+
             let name = index.get_name(entry);
             let dir = index.get_dir(entry);
+            let dir_idx = entry.dir_idx();
 
             let mut matched_bucket: Option<usize> = None;
-            if terms.iter().all(|t| contains_ignore_case(name, t)) {
-                if name.len() >= first_term.len()
-                    && name.as_bytes()[..first_term.len()]
-                        .eq_ignore_ascii_case(first_term.as_bytes())
-                {
+            let mut name_mask: u32 = 0;
+            let mut all_in_name = true;
+            for (ti, t) in prepared.iter().enumerate() {
+                if contains_prepared(name, t) {
+                    if ti < 32 {
+                        name_mask |= 1u32 << ti;
+                    }
+                } else {
+                    all_in_name = false;
+                    if !has_any_slash && acc.b3.len() >= limit {
+                        break;
+                    }
+                }
+            }
+
+            if all_in_name {
+                if starts_with_prepared(name, first_term) {
                     if acc.b0.len() < limit {
                         matched_bucket = Some(0);
                     }
@@ -229,9 +359,26 @@ pub fn search_top_matches(
                 } else if acc.b2.len() < limit {
                     matched_bucket = Some(2);
                 }
-            } else if acc.b3.len() < limit && entry_matches_path(dir, name, terms, &mut acc.scratch)
-            {
-                matched_bucket = Some(3);
+            } else if acc.b3.len() < limit {
+                let matched_b3 = if has_any_slash {
+                    acc.scratch.clear();
+                    acc.scratch.reserve(dir.len() + 1 + name.len());
+                    acc.scratch.push_str(dir);
+                    acc.scratch.push('/');
+                    acc.scratch.push_str(name);
+                    prepared.iter().enumerate().all(|(ti, t)| {
+                        (ti < 32 && (name_mask & (1u32 << ti)) != 0)
+                            || contains_prepared(&acc.scratch, t)
+                    })
+                } else {
+                    prepared.iter().enumerate().all(|(ti, t)| {
+                        (ti < 32 && (name_mask & (1u32 << ti)) != 0)
+                            || dir_matches_term_cached(dir_idx, dir, ti, t, &dir_mask)
+                    })
+                };
+                if matched_b3 {
+                    matched_bucket = Some(3);
+                }
             }
 
             if let Some(b) = matched_bucket {
@@ -511,9 +658,18 @@ impl<'a> Drop for ThreadWorker<'a> {
     }
 }
 
-pub fn build_index() -> FileIndex {
+pub fn build_index(cfg: &IndexConfig) -> FileIndex {
     let start = Instant::now();
-    let mut builder = WalkBuilder::new("/");
+    let roots: Vec<PathBuf> = if cfg.scan_roots.is_empty() {
+        vec![PathBuf::from("/")]
+    } else {
+        cfg.scan_roots.iter().map(PathBuf::from).collect()
+    };
+
+    let mut builder = WalkBuilder::new(&roots[0]);
+    for extra in &roots[1..] {
+        builder.add(extra);
+    }
 
     if let Ok(home) = std::env::var("HOME") {
         let ignore_file_path = PathBuf::from(format!("{}/.config/fast-file-search/ignore", home));
@@ -526,17 +682,26 @@ pub fn build_index() -> FileIndex {
         }
     }
 
-    builder.hidden(false).ignore(true).filter_entry(|entry| {
-        if let Some(name) = entry.file_name().to_str() {
-            if is_junk_dir_name(name) {
-                return false;
+    let filter_cfg = cfg.clone();
+    let explicit_roots = roots.clone();
+    builder
+        .hidden(!cfg.include_hidden)
+        .ignore(true)
+        .git_ignore(cfg.respect_gitignore)
+        .git_global(cfg.respect_gitignore)
+        .git_exclude(cfg.respect_gitignore)
+        .filter_entry(move |entry| {
+            if let Some(name) = entry.file_name().to_str() {
+                if filter_cfg.is_junk_dir_name(name) {
+                    return false;
+                }
             }
-        }
-        !matches!(
-            entry.path().to_str(),
-            Some("/proc" | "/sys" | "/dev" | "/run" | "/tmp")
-        )
-    });
+            let p = entry.path();
+            !filter_cfg.skip_paths.iter().any(|sp| {
+                let skip = std::path::Path::new(sp);
+                p == skip && !explicit_roots.iter().any(|r| r == skip)
+            })
+        });
 
     let accumulator = Mutex::new(IndexAccumulator::new());
     let walker = builder.build_parallel();
@@ -665,6 +830,7 @@ pub fn build_index() -> FileIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn make_test_index(rows: &[(&str, &str, u32, u64, bool)]) -> FileIndex {
         let mut acc = IndexAccumulator::new();
@@ -698,18 +864,10 @@ mod tests {
             ("/etc", "report_sys.txt", 500, 10, false),
         ]);
         let mut delta = LiveDelta::default();
-        // LiveDelta entry with older mtime should sort AFTER newer FileIndex entry in same bucket
         delta.record_upsert("/home/u/docs/report_old.txt".into(), 20, 100, false);
         delta.record_remove("/home/u/old_dir".into(), true);
 
-        let hits = search_top_matches(
-            &idx,
-            &delta,
-            &["report"],
-            "/home/u",
-            "/home/u/",
-            MAX_RESULTS,
-        );
+        let hits = search_top_matches(&idx, &delta, &["report"], "/home/u", "/home/u/", 100);
         let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
         assert_eq!(
             paths,
@@ -735,19 +893,20 @@ mod tests {
         assert_eq!(
             paths,
             vec![
-                "/home/u/notes_prefix.txt", // b0: name starts with "note"
-                "/home/u/my_note_home.txt", // b1: name contains "note" in $HOME
-                "/var/my_note.txt",         // b2: name contains "note" outside $HOME
-                "/opt/notes/readme.md",     // b3: dir+name path match
+                "/home/u/notes_prefix.txt",
+                "/home/u/my_note_home.txt",
+                "/var/my_note.txt",
+                "/opt/notes/readme.md",
             ]
         );
     }
 
     #[test]
-    fn slash_and_multi_term_queries_work_case_insensitively() {
+    fn slash_multi_term_and_unicode_queries_work_case_insensitively() {
         let idx = make_test_index(&[
             ("/home/u/Docs", "Q4_Report.pdf", 500, 10, false),
             ("/home/u/Other", "Q4_Report.pdf", 600, 10, false),
+            ("/home/u/Prüfung", "Übersicht.txt", 700, 10, false),
         ]);
         let delta = LiveDelta::default();
 
@@ -760,8 +919,59 @@ mod tests {
         assert_eq!(hits2.len(), 1);
         assert_eq!(hits2[0].path, "/home/u/Docs/Q4_Report.pdf");
 
+        let uni = search_top_matches(
+            &idx,
+            &delta,
+            &["über", "prüfung"],
+            "/home/u",
+            "/home/u/",
+            10,
+        );
+        assert_eq!(uni.len(), 1);
+        assert_eq!(uni[0].path, "/home/u/Prüfung/Übersicht.txt");
+
         let empty = search_top_matches(&idx, &delta, &["docs", "nope"], "/home/u", "/home/u/", 10);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn build_index_honors_respect_gitignore_toggle() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ffs_idx_gi_{}_{}", std::process::id(), nanos));
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        fs::write(root.join("visible.txt"), b"ok").unwrap();
+        fs::write(root.join("hidden.log"), b"no").unwrap();
+
+        let mut cfg = IndexConfig::default();
+        cfg.scan_roots = vec![root.to_string_lossy().into_owned()];
+        cfg.skip_paths.clear();
+
+        cfg.respect_gitignore = true;
+        let idx_gi = build_index(&cfg);
+        let names_gi: Vec<String> = idx_gi
+            .entries
+            .iter()
+            .map(|e| idx_gi.get_name(e).to_string())
+            .collect();
+        assert!(names_gi.iter().any(|n| n == "visible.txt"));
+        assert!(!names_gi.iter().any(|n| n == "hidden.log"));
+
+        cfg.respect_gitignore = false;
+        let idx_all = build_index(&cfg);
+        let names_all: Vec<String> = idx_all
+            .entries
+            .iter()
+            .map(|e| idx_all.get_name(e).to_string())
+            .collect();
+        assert!(names_all.iter().any(|n| n == "visible.txt"));
+        assert!(names_all.iter().any(|n| n == "hidden.log"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -803,7 +1013,6 @@ mod tests {
     fn name_chunk_rollover_across_4mib_boundary() {
         let mut acc = IndexAccumulator::new();
         let dirs = vec!["/data".to_string()];
-        // ~22,000 * 200 bytes > 4 MiB NAME_CHUNK_SIZE
         let count = (NAME_CHUNK_SIZE / 200) + 1_000;
         let mut names = String::with_capacity(count * 200);
         let mut items = Vec::with_capacity(count);

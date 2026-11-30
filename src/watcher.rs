@@ -3,90 +3,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::WalkBuilder;
 use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
 use notify::{Config, ErrorKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use serde::{Deserialize, Serialize};
 
-const WATCH_APPLY_BATCH_SIZE: usize = 256;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WatchesConfig {
-    #[serde(default)]
-    pub paths: Vec<String>,
-    #[serde(default)]
-    pub excludes: Vec<String>,
-    #[serde(default = "default_max_depth")]
-    pub max_depth: Option<usize>,
-}
-
-fn default_max_depth() -> Option<usize> {
-    Some(3)
-}
-
-#[inline]
-pub fn is_junk_dir_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("$RECYCLE.BIN")
-        || name.eq_ignore_ascii_case("System Volume Information")
-        || name.eq_ignore_ascii_case("$WinREAgent")
-        || name.eq_ignore_ascii_case("Config.Msi")
-        || name == "lost+found"
-        || name == ".Spotlight-V100"
-        || name == ".fseventsd"
-        || name == ".Trashes"
-        || name.starts_with(".Trash-")
-}
-
-pub fn watches_config_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("fast-file-search/watches.json"));
-        }
-    }
-    std::env::var("HOME")
-        .ok()
-        .map(|h| PathBuf::from(h).join(".config/fast-file-search/watches.json"))
-}
-
-pub fn load_or_init_watches() -> WatchesConfig {
-    if let Some(cfg_path) = watches_config_path() {
-        if let Ok(raw) = fs::read_to_string(&cfg_path) {
-            if let Ok(parsed) = serde_json::from_str::<WatchesConfig>(&raw) {
-                return parsed;
-            }
-        }
-
-        let mut defaults = Vec::new();
-        if let Ok(home) = std::env::var("HOME") {
-            for sub in ["Desktop", "Documents", "Downloads", "Projects"] {
-                let p = PathBuf::from(&home).join(sub);
-                if p.is_dir() {
-                    defaults.push(p.to_string_lossy().into_owned());
-                }
-            }
-        }
-        let cfg = WatchesConfig {
-            paths: defaults,
-            excludes: Vec::new(),
-            max_depth: default_max_depth(),
-        };
-        if let Some(parent) = cfg_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
-            let _ = fs::write(&cfg_path, json);
-        }
-        return cfg;
-    }
-    WatchesConfig {
-        paths: Vec::new(),
-        excludes: Vec::new(),
-        max_depth: default_max_depth(),
-    }
-}
+use crate::config::{AppConfig, IndexConfig, WatchConfig};
 
 pub fn read_max_user_watches() -> u64 {
     fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
@@ -123,10 +47,11 @@ impl LiveDelta {
             return true;
         }
         if !self.removed_dirs.is_empty() {
-            return self
-                .removed_dirs
-                .keys()
-                .any(|prefix| path.starts_with(prefix));
+            for (idx, _) in path.match_indices('/') {
+                if idx > 0 && self.removed_dirs.contains_key(&path[..idx]) {
+                    return true;
+                }
+            }
         }
         false
     }
@@ -152,11 +77,15 @@ impl LiveDelta {
         let was_dir = treat_as_dir || self.added.get(&path).map(|e| e.is_dir).unwrap_or(false);
         self.added.remove(&path);
 
-        let dir_prefix = format!("{path}/");
-        let had_children = self.added.keys().any(|k| k.starts_with(&dir_prefix));
-        if was_dir || had_children {
+        let mut has_children = false;
+        if !self.added.is_empty() {
+            let dir_prefix = format!("{path}/");
+            let before = self.added.len();
             self.added.retain(|k, _| !k.starts_with(&dir_prefix));
-            self.removed_dirs.insert(dir_prefix, seq);
+            has_children = self.added.len() < before;
+        }
+        if was_dir || has_children {
+            self.removed_dirs.insert(path.clone(), seq);
         }
         self.removed.insert(path, seq);
     }
@@ -184,6 +113,26 @@ fn build_user_gitignore() -> Gitignore {
         .unwrap_or_else(|_| GitignoreBuilder::new("/").build().unwrap())
 }
 
+fn build_dir_gitignore(dir: &Path, respect_gitignore: bool) -> Option<Gitignore> {
+    let gi = dir.join(".gitignore");
+    let ig = dir.join(".ignore");
+    let has_gi = respect_gitignore && gi.is_file();
+    let has_ig = ig.is_file();
+    if !has_gi && !has_ig {
+        return None;
+    }
+
+    let mut gb = GitignoreBuilder::new(dir);
+    // Add .gitignore before .ignore so .ignore rules override .gitignore
+    if has_gi {
+        let _ = gb.add(&gi);
+    }
+    if has_ig {
+        let _ = gb.add(&ig);
+    }
+    gb.build().ok()
+}
+
 /// Longest matching prefix between `roots` and `excludes` wins.
 fn is_excluded_by_config(path: &Path, roots: &[PathBuf], excludes: &[PathBuf]) -> bool {
     let best_root_len = roots
@@ -199,6 +148,13 @@ fn is_excluded_by_config(path: &Path, roots: &[PathBuf], excludes: &[PathBuf]) -
         .max()
         .unwrap_or(0);
     best_excl_len > best_root_len
+}
+
+fn best_enclosing_root<'a>(path: &Path, roots: &'a [PathBuf]) -> Option<&'a PathBuf> {
+    roots
+        .iter()
+        .filter(|r| path.starts_with(r))
+        .max_by_key(|r| r.as_os_str().len())
 }
 
 fn depth_from_roots(path: &Path, roots: &[PathBuf]) -> Option<usize> {
@@ -217,6 +173,7 @@ fn make_walk_builder(
     roots: Vec<PathBuf>,
     excludes: Vec<PathBuf>,
     max_depth: Option<usize>,
+    index_cfg: IndexConfig,
 ) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     if let Some(d) = max_depth {
@@ -233,22 +190,22 @@ fn make_walk_builder(
         }
     }
     builder
-        .hidden(false)
+        .hidden(!index_cfg.include_hidden)
         .ignore(true)
+        .git_ignore(index_cfg.respect_gitignore)
+        .git_global(index_cfg.respect_gitignore)
+        .git_exclude(index_cfg.respect_gitignore)
         .filter_entry(move |entry| {
             if entry.file_name() == ".git" {
                 return false;
             }
             if let Some(name) = entry.file_name().to_str() {
-                if is_junk_dir_name(name) {
+                if index_cfg.is_junk_dir_name(name) {
                     return false;
                 }
             }
             let p = entry.path();
-            if matches!(
-                p.to_str(),
-                Some("/proc" | "/sys" | "/dev" | "/run" | "/tmp")
-            ) {
+            if index_cfg.is_skipped_path(p, &roots) {
                 return false;
             }
             !is_excluded_by_config(p, &roots, &excludes)
@@ -256,7 +213,7 @@ fn make_walk_builder(
     builder
 }
 
-fn collect_desired_dirs(cfg: &WatchesConfig) -> HashSet<PathBuf> {
+fn collect_desired_dirs(cfg: &WatchConfig, index_cfg: &IndexConfig) -> HashSet<PathBuf> {
     let roots: Vec<PathBuf> = cfg.paths.iter().map(PathBuf::from).collect();
     let excludes: Vec<PathBuf> = cfg.excludes.iter().map(PathBuf::from).collect();
     let mut desired_dirs = HashSet::new();
@@ -265,7 +222,13 @@ fn collect_desired_dirs(cfg: &WatchesConfig) -> HashSet<PathBuf> {
         if !root.is_dir() {
             continue;
         }
-        let wb = make_walk_builder(root, roots.clone(), excludes.clone(), cfg.max_depth);
+        let wb = make_walk_builder(
+            root,
+            roots.clone(),
+            excludes.clone(),
+            cfg.max_depth,
+            index_cfg.clone(),
+        );
         for result in wb.build() {
             if let Ok(entry) = result {
                 if entry.file_type().map_or(false, |ft| ft.is_dir()) {
@@ -287,21 +250,30 @@ pub struct WatchManager {
     watcher: RecommendedWatcher,
     watched_dirs: HashSet<PathBuf>,
     gitignore: Gitignore,
+    local_ignores: HashMap<PathBuf, Option<Gitignore>>,
     roots: Vec<PathBuf>,
     excludes: Vec<PathBuf>,
     max_depth: Option<usize>,
+    index_cfg: IndexConfig,
     status: Arc<WatchStatus>,
 }
 
 impl WatchManager {
-    fn new(watcher: RecommendedWatcher, status: Arc<WatchStatus>) -> Self {
+    fn new_with_gitignore(
+        watcher: RecommendedWatcher,
+        status: Arc<WatchStatus>,
+        index_cfg: IndexConfig,
+        gitignore: Gitignore,
+    ) -> Self {
         Self {
             watcher,
             watched_dirs: HashSet::new(),
-            gitignore: build_user_gitignore(),
+            gitignore,
+            local_ignores: HashMap::new(),
             roots: Vec::new(),
             excludes: Vec::new(),
-            max_depth: default_max_depth(),
+            max_depth: Some(3),
+            index_cfg,
             status,
         }
     }
@@ -312,27 +284,84 @@ impl WatchManager {
             .store(self.watched_dirs.len() as u32, Ordering::Relaxed);
     }
 
-    fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
-        if ["/proc", "/sys", "/dev", "/run"]
-            .iter()
-            .any(|p| path.starts_with(p))
-            || (path.starts_with("/tmp") && !self.roots.iter().any(|r| r.starts_with("/tmp")))
-        {
+    fn invalidate_ignore_for_path(&mut self, path: &Path) {
+        if matches!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some(".gitignore" | ".ignore")
+        ) {
+            if let Some(parent) = path.parent() {
+                self.local_ignores.remove(parent);
+            }
+        }
+    }
+
+    fn is_ignored(&mut self, path: &Path, is_dir: bool) -> bool {
+        if self.index_cfg.is_skipped_path(path, &self.roots) {
             return true;
         }
 
         if path.components().any(|c| {
             let s = c.as_os_str();
-            s == ".git" || s.to_str().map_or(false, is_junk_dir_name)
+            s == ".git"
+                || s.to_str()
+                    .map_or(false, |n| self.index_cfg.is_junk_dir_name(n))
         }) {
             return true;
         }
+
+        if !self.index_cfg.include_hidden {
+            let check_path = best_enclosing_root(path, &self.roots)
+                .and_then(|r| path.strip_prefix(r).ok())
+                .unwrap_or(path);
+            if check_path.components().any(|c| {
+                c.as_os_str()
+                    .to_str()
+                    .map_or(false, |n| n.starts_with('.') && n != "." && n != "..")
+            }) {
+                return true;
+            }
+        }
+
         if is_excluded_by_config(path, &self.roots, &self.excludes) {
             return true;
         }
-        self.gitignore
+
+        if self
+            .gitignore
             .matched_path_or_any_parents(path, is_dir)
             .is_ignore()
+        {
+            return true;
+        }
+
+        // Check local .gitignore / .ignore files bottom-up to the enclosing watch root
+        let stop_root = best_enclosing_root(path, &self.roots).cloned();
+        let respect_gi = self.index_cfg.respect_gitignore;
+        let mut cursor = path.parent();
+
+        while let Some(dir) = cursor {
+            if !self.local_ignores.contains_key(dir) {
+                let compiled = build_dir_gitignore(dir, respect_gi);
+                self.local_ignores.insert(dir.to_path_buf(), compiled);
+            }
+
+            if let Some(Some(matcher)) = self.local_ignores.get(dir) {
+                let m = matcher.matched_path_or_any_parents(path, is_dir);
+                if m.is_ignore() {
+                    return true;
+                }
+                if m.is_whitelist() {
+                    return false;
+                }
+            }
+
+            if stop_root.as_deref() == Some(dir) {
+                break;
+            }
+            cursor = dir.parent();
+        }
+
+        false
     }
 
     fn watch_new_subtree(&mut self, dir: &Path) -> Vec<(String, u64, u32, bool)> {
@@ -351,13 +380,24 @@ impl WatchManager {
             return Vec::new();
         }
 
-        // Walk 1 level deeper than remaining watch depth so direct children of a
-        // newly moved/created `max_depth` folder are still recorded in LiveDelta.
+        // Watch root of the new subtree before walking so fast child creates aren't missed
+        if !self.watched_dirs.contains(dir)
+            && self.watcher.watch(dir, RecursiveMode::NonRecursive).is_ok()
+        {
+            self.watched_dirs.insert(dir.to_path_buf());
+        }
+
         let walk_depth = self
             .max_depth
             .map(|md| md.saturating_sub(cur_depth).saturating_add(1));
         let mut discovered = Vec::new();
-        let wb = make_walk_builder(dir, self.roots.clone(), self.excludes.clone(), walk_depth);
+        let wb = make_walk_builder(
+            dir,
+            self.roots.clone(),
+            self.excludes.clone(),
+            walk_depth,
+            self.index_cfg.clone(),
+        );
 
         for result in wb.build() {
             let Ok(entry) = result else { continue };
@@ -403,24 +443,41 @@ impl WatchManager {
         for d in gone {
             let _ = self.watcher.unwatch(&d);
             self.watched_dirs.remove(&d);
+            self.local_ignores.remove(&d);
         }
         self.sync_active_count();
     }
 }
 
 /// Applies `cfg` without blocking `GetWatchStatus` or starving the inotify thread.
-pub fn apply_watches_config(mgr_arc: &Arc<Mutex<WatchManager>>, cfg: &WatchesConfig) -> u32 {
-    let desired_dirs = collect_desired_dirs(cfg);
-    let new_gitignore = build_user_gitignore();
-    let new_roots: Vec<PathBuf> = cfg.paths.iter().map(PathBuf::from).collect();
-    let new_excludes: Vec<PathBuf> = cfg.excludes.iter().map(PathBuf::from).collect();
+pub fn apply_watches_config(mgr_arc: &Arc<Mutex<WatchManager>>, cfg: &AppConfig) -> u32 {
+    apply_watches_config_inner(mgr_arc, cfg, true)
+}
+
+fn apply_watches_config_inner(
+    mgr_arc: &Arc<Mutex<WatchManager>>,
+    cfg: &AppConfig,
+    load_user_ignore: bool,
+) -> u32 {
+    let desired_dirs = collect_desired_dirs(&cfg.watchers, &cfg.index);
+    let new_gitignore = if load_user_ignore {
+        build_user_gitignore()
+    } else {
+        Gitignore::empty()
+    };
+
+    let new_roots: Vec<PathBuf> = cfg.watchers.paths.iter().map(PathBuf::from).collect();
+    let new_excludes: Vec<PathBuf> = cfg.watchers.excludes.iter().map(PathBuf::from).collect();
+    let batch_size = cfg.watchers.apply_batch_size.max(1);
 
     let (to_unwatch, to_watch) = {
         let mut mgr = mgr_arc.lock().unwrap();
         mgr.gitignore = new_gitignore;
+        mgr.local_ignores.clear();
         mgr.roots = new_roots;
         mgr.excludes = new_excludes;
-        mgr.max_depth = cfg.max_depth;
+        mgr.max_depth = cfg.watchers.max_depth;
+        mgr.index_cfg = cfg.index.clone();
 
         let unwatch: Vec<PathBuf> = mgr
             .watched_dirs
@@ -434,7 +491,7 @@ pub fn apply_watches_config(mgr_arc: &Arc<Mutex<WatchManager>>, cfg: &WatchesCon
         (unwatch, watch)
     };
 
-    for chunk in to_unwatch.chunks(WATCH_APPLY_BATCH_SIZE) {
+    for chunk in to_unwatch.chunks(batch_size) {
         let mut mgr = mgr_arc.lock().unwrap();
         for dir in chunk {
             let _ = mgr.watcher.unwatch(dir);
@@ -444,7 +501,7 @@ pub fn apply_watches_config(mgr_arc: &Arc<Mutex<WatchManager>>, cfg: &WatchesCon
     }
 
     let mut limit_hit = false;
-    for chunk in to_watch.chunks(WATCH_APPLY_BATCH_SIZE) {
+    for chunk in to_watch.chunks(batch_size) {
         if limit_hit {
             break;
         }
@@ -496,7 +553,8 @@ fn handle_upsert(
         }
     } else {
         {
-            let mgr = watch_mgr.lock().unwrap();
+            let mut mgr = watch_mgr.lock().unwrap();
+            mgr.invalidate_ignore_for_path(path);
             if mgr.is_ignored(path, false) {
                 return;
             }
@@ -524,6 +582,7 @@ fn handle_remove(
 ) {
     let was_watched_dir = {
         let mut mgr = watch_mgr.lock().unwrap();
+        mgr.invalidate_ignore_for_path(path);
         if mgr.watched_dirs.contains(path) {
             mgr.unwatch_prefix(path);
             true
@@ -535,15 +594,38 @@ fn handle_remove(
     d.record_remove(path.to_string_lossy().into_owned(), was_watched_dir);
 }
 
-pub fn start_watcher(
-    delta: Arc<RwLock<LiveDelta>>,
-) -> (Arc<Mutex<WatchManager>>, Arc<WatchStatus>) {
-    start_watcher_with_config(delta, load_or_init_watches())
+fn cancel_pending_prefix(pending: &mut HashMap<PathBuf, Instant>, path: &Path) {
+    pending.retain(|k, _| k != path && !k.starts_with(path));
 }
 
-pub fn start_watcher_with_config(
+fn flush_expired_modifies(
+    pending: &mut HashMap<PathBuf, Instant>,
+    watch_mgr: &Arc<Mutex<WatchManager>>,
+    delta: &Arc<RwLock<LiveDelta>>,
+) {
+    let now = Instant::now();
+    let expired: Vec<PathBuf> = pending
+        .iter()
+        .filter(|&(_, &deadline)| deadline <= now)
+        .map(|(p, _)| p.clone())
+        .collect();
+    for p in expired {
+        pending.remove(&p);
+        handle_upsert(&p, watch_mgr, delta);
+    }
+}
+
+pub fn start_watcher(
     delta: Arc<RwLock<LiveDelta>>,
-    cfg: WatchesConfig,
+    cfg_arc: Arc<RwLock<AppConfig>>,
+) -> (Arc<Mutex<WatchManager>>, Arc<WatchStatus>) {
+    start_watcher_with_options(delta, cfg_arc, true)
+}
+
+fn start_watcher_with_options(
+    delta: Arc<RwLock<LiveDelta>>,
+    cfg_arc: Arc<RwLock<AppConfig>>,
+    load_user_ignore: bool,
 ) -> (Arc<Mutex<WatchManager>>, Arc<WatchStatus>) {
     let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
     let watcher = RecommendedWatcher::new(
@@ -554,48 +636,100 @@ pub fn start_watcher_with_config(
     )
     .expect("failed to initialize inotify watcher");
 
+    let cfg_snapshot = cfg_arc.read().unwrap().clone();
     let status = Arc::new(WatchStatus::default());
-    let watch_mgr = Arc::new(Mutex::new(WatchManager::new(watcher, Arc::clone(&status))));
-    let count = apply_watches_config(&watch_mgr, &cfg);
+    let gi = if load_user_ignore {
+        build_user_gitignore()
+    } else {
+        Gitignore::empty()
+    };
+    let watch_mgr = Arc::new(Mutex::new(WatchManager::new_with_gitignore(
+        watcher,
+        Arc::clone(&status),
+        cfg_snapshot.index.clone(),
+        gi,
+    )));
+    let count = apply_watches_config_inner(&watch_mgr, &cfg_snapshot, load_user_ignore);
     eprintln!(
         "Watching {} directories across {} roots (max_depth={:?}, excludes={})",
         count,
-        cfg.paths.len(),
-        cfg.max_depth,
-        cfg.excludes.len()
+        cfg_snapshot.watchers.paths.len(),
+        cfg_snapshot.watchers.max_depth,
+        cfg_snapshot.watchers.excludes.len()
     );
 
     let mgr_bg = Arc::clone(&watch_mgr);
     std::thread::Builder::new()
         .name("fs-watcher".into())
         .spawn(move || {
-            while let Ok(res) = rx.recv() {
-                let Ok(event) = res else { continue };
-                match event.kind {
-                    EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
-                        if event.paths.len() >= 2 {
-                            handle_remove(&event.paths[0], &mgr_bg, &delta);
-                            handle_upsert(&event.paths[1], &mgr_bg, &delta);
-                        }
+            let mut pending_modifies: HashMap<PathBuf, Instant> = HashMap::new();
+
+            loop {
+                let res = if let Some(&earliest) = pending_modifies.values().min() {
+                    let now = Instant::now();
+                    if earliest <= now {
+                        flush_expired_modifies(&mut pending_modifies, &mgr_bg, &delta);
+                        continue;
                     }
-                    EventKind::Modify(ModifyKind::Name(RenameMode::From))
-                    | EventKind::Remove(_) => {
-                        for p in &event.paths {
-                            handle_remove(p, &mgr_bg, &delta);
+                    match rx.recv_timeout(earliest - now) {
+                        Ok(ev) => ev,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            flush_expired_modifies(&mut pending_modifies, &mgr_bg, &delta);
+                            continue;
                         }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                    EventKind::Create(_)
-                    | EventKind::Access(AccessKind::Close(AccessMode::Write))
-                    | EventKind::Modify(
-                        ModifyKind::Data(_)
-                        | ModifyKind::Metadata(_)
-                        | ModifyKind::Name(RenameMode::To | RenameMode::Any),
-                    ) => {
-                        for p in &event.paths {
-                            handle_upsert(p, &mgr_bg, &delta);
+                } else {
+                    match rx.recv() {
+                        Ok(ev) => ev,
+                        Err(_) => break,
+                    }
+                };
+
+                if let Ok(event) = res {
+                    match event.kind {
+                        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
+                            if event.paths.len() >= 2 {
+                                cancel_pending_prefix(&mut pending_modifies, &event.paths[0]);
+                                pending_modifies.remove(&event.paths[1]);
+                                handle_remove(&event.paths[0], &mgr_bg, &delta);
+                                handle_upsert(&event.paths[1], &mgr_bg, &delta);
+                            }
                         }
+                        EventKind::Modify(ModifyKind::Name(RenameMode::From))
+                        | EventKind::Remove(_) => {
+                            for p in &event.paths {
+                                cancel_pending_prefix(&mut pending_modifies, p);
+                                handle_remove(p, &mgr_bg, &delta);
+                            }
+                        }
+                        EventKind::Create(_)
+                        | EventKind::Access(AccessKind::Close(AccessMode::Write))
+                        | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Any)) => {
+                            for p in &event.paths {
+                                pending_modifies.remove(p);
+                                handle_upsert(p, &mgr_bg, &delta);
+                            }
+                        }
+                        EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_)) => {
+                            let debounce_ms = cfg_arc.read().unwrap().watchers.debounce_ms;
+                            if debounce_ms == 0 {
+                                for p in &event.paths {
+                                    handle_upsert(p, &mgr_bg, &delta);
+                                }
+                            } else {
+                                let deadline = Instant::now() + Duration::from_millis(debounce_ms);
+                                for p in &event.paths {
+                                    pending_modifies.entry(p.clone()).or_insert(deadline);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                }
+
+                if !pending_modifies.is_empty() {
+                    flush_expired_modifies(&mut pending_modifies, &mgr_bg, &delta);
                 }
             }
         })
@@ -607,14 +741,16 @@ pub fn start_watcher_with_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
-    fn removing_watched_dir_not_in_delta_shadows_descendants() {
+    fn removing_watched_dir_not_in_delta_shadows_descendants_without_sibling_collision() {
         let mut delta = LiveDelta::default();
         delta.record_remove("/home/u/project".into(), true);
 
         assert!(delta.is_shadowed_or_removed("/home/u/project"));
         assert!(delta.is_shadowed_or_removed("/home/u/project/src/main.rs"));
+        assert!(delta.is_shadowed_or_removed("/home/u/project/a/b/c/d.txt"));
         assert!(!delta.is_shadowed_or_removed("/home/u/project_other/main.rs"));
     }
 
@@ -638,7 +774,7 @@ mod tests {
         delta.prune_up_to(cutoff);
         assert!(!delta.added.contains_key("/a"));
         assert!(!delta.removed.contains_key("/b"));
-        assert!(!delta.removed_dirs.contains_key("/b/"));
+        assert!(!delta.removed_dirs.contains_key("/b"));
         assert!(delta.added.contains_key("/c"));
     }
 
@@ -679,14 +815,14 @@ mod tests {
     }
 
     fn wait_until(mut cond: impl FnMut() -> bool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
             if cond() {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
         }
-        panic!("condition not met within 2s");
+        panic!("condition not met within 3s");
     }
 
     #[test]
@@ -702,15 +838,43 @@ mod tests {
     }
 
     #[test]
-    fn is_ignored_checks_git_junk_and_system_paths() {
+    fn is_ignored_checks_git_junk_system_and_local_gitignore() {
+        let root = unique_temp_dir("gitignore");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(root.join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+        fs::write(sub.join(".gitignore"), "!keep.log\n").unwrap();
+
         let watcher = RecommendedWatcher::new(|_| {}, Config::default()).unwrap();
-        let mgr = WatchManager::new(watcher, Arc::new(WatchStatus::default()));
+        let mut mgr = WatchManager::new_with_gitignore(
+            watcher,
+            Arc::new(WatchStatus::default()),
+            IndexConfig::default(),
+            Gitignore::empty(),
+        );
+        mgr.roots = vec![root.clone()];
 
         assert!(mgr.is_ignored(Path::new("/home/u/repo/.git/config"), false));
-        assert!(!mgr.is_ignored(Path::new("/home/u/repo/.gitignore"), false));
+        assert!(!mgr.is_ignored(&root.join(".gitignore"), false));
+        assert!(mgr.is_ignored(&root.join("app.log"), false));
+        assert!(mgr.is_ignored(&root.join("ignored_dir"), true));
+        // Inner whitelist overrides outer *.log
+        assert!(!mgr.is_ignored(&sub.join("keep.log"), false));
+
+        // Invalidating .gitignore picks up edits
+        fs::write(root.join(".gitignore"), "").unwrap();
+        mgr.invalidate_ignore_for_path(&root.join(".gitignore"));
+        assert!(!mgr.is_ignored(&root.join("app.log"), false));
+
+        // Disabling respect_gitignore exposes *.log while keeping .git/junk hidden
+        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        mgr.local_ignores.clear();
+        mgr.index_cfg.respect_gitignore = false;
+        assert!(!mgr.is_ignored(&root.join("app.log"), false));
         assert!(mgr.is_ignored(Path::new("/home/u/.Trash-1000/old.txt"), false));
-        assert!(mgr.is_ignored(Path::new("/mnt/$RECYCLE.BIN/x"), true));
         assert!(mgr.is_ignored(Path::new("/proc/1/status"), false));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -718,19 +882,20 @@ mod tests {
         let root = unique_temp_dir("depth");
         let d1 = root.join("d1");
         let d2 = d1.join("d2");
-        let d3 = d2.join("d3"); // beyond max_depth = 2
+        let d3 = d2.join("d3");
         let git = root.join(".git/objects");
         let skip = root.join("skip/sub");
         for p in [&d3, &git, &skip] {
             fs::create_dir_all(p).unwrap();
         }
 
-        let cfg = WatchesConfig {
+        let watch_cfg = WatchConfig {
             paths: vec![root.to_string_lossy().into_owned()],
             excludes: vec![root.join("skip").to_string_lossy().into_owned()],
             max_depth: Some(2),
+            ..WatchConfig::default()
         };
-        let dirs = collect_desired_dirs(&cfg);
+        let dirs = collect_desired_dirs(&watch_cfg, &IndexConfig::default());
 
         assert!(dirs.contains(&root));
         assert!(dirs.contains(&d1));
@@ -747,25 +912,36 @@ mod tests {
     }
 
     #[test]
-    fn inotify_tracks_create_rename_and_dir_delete() {
+    fn inotify_tracks_create_burst_modify_rename_and_dir_delete() {
         let root = unique_temp_dir("inotify");
         let delta = Arc::new(RwLock::new(LiveDelta::default()));
-        let cfg = WatchesConfig {
+        let mut app_cfg = AppConfig::default();
+        app_cfg.watchers = WatchConfig {
             paths: vec![root.to_string_lossy().into_owned()],
             excludes: Vec::new(),
             max_depth: Some(2),
+            apply_batch_size: 256,
+            debounce_ms: 80,
         };
-        let (mgr, _status) = start_watcher_with_config(Arc::clone(&delta), cfg);
+        let cfg_arc = Arc::new(RwLock::new(app_cfg));
+        let (mgr, _status) = start_watcher_with_options(Arc::clone(&delta), cfg_arc, false);
 
         let a = root.join("a.txt");
         let b = root.join("b.txt");
-        fs::write(&a, b"hello").unwrap();
+        {
+            let mut f = fs::File::create(&a).unwrap();
+            for _ in 0..20 {
+                f.write_all(b"chunk").unwrap();
+                f.flush().unwrap();
+            }
+        }
         wait_until(|| {
             delta
                 .read()
                 .unwrap()
                 .added
-                .contains_key(a.to_str().unwrap())
+                .get(a.to_str().unwrap())
+                .map_or(false, |e| e.size == 100)
         });
 
         fs::rename(&a, &b).unwrap();

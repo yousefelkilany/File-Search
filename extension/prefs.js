@@ -5,10 +5,11 @@ import { ExtensionPreferences } from 'resource:///org/gnome/Shell/Extensions/js/
 
 import {
     DEPTH_OPTIONS,
-    loadWatchesConfig,
+    loadConfigState,
+    openConfigFile,
     openIgnoreFile,
-    saveWatchesConfig,
-    serializeConfig,
+    saveConfigState,
+    serializeStateSnapshot,
 } from './prefs/config.js';
 import { callManagerDbus } from './prefs/dbus.js';
 import { createWatcherTree } from './prefs/dirTree.js';
@@ -28,15 +29,15 @@ function formatRelativeTime(unixSecs) {
 
 export default class FileSearchPreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
-        window.set_default_size(640, 740);
+        window.set_default_size(640, 780);
 
-        const loaded = loadWatchesConfig();
-        const state = {
-            selected: loaded.paths,
-            excluded: loaded.excludes,
-            maxDepth: loaded.maxDepth,
-        };
-        let savedSnapshot = serializeConfig(state.selected, state.excluded, state.maxDepth);
+        const state = loadConfigState();
+        let savedSnapshot = serializeStateSnapshot(
+            state.selected,
+            state.excluded,
+            state.maxDepth,
+            state.respectGitignore
+        );
 
         const page = new Adw.PreferencesPage({
             title: 'Search & Watchers',
@@ -56,6 +57,13 @@ export default class FileSearchPreferences extends ExtensionPreferences {
         indexRow.add_suffix(rebuildBtn);
         indexGroup.add(indexRow);
 
+        const gitignoreRow = new Adw.SwitchRow({
+            title: 'Respect .gitignore Files',
+            subtitle: 'Skip gitignored paths in both index scans and live watchers',
+            active: state.respectGitignore,
+        });
+        indexGroup.add(gitignoreRow);
+
         const ignoreRow = new Adw.ActionRow({
             title: 'Ignore Patterns',
             subtitle: '~/.config/fast-file-search/ignore (.gitignore syntax)',
@@ -66,12 +74,23 @@ export default class FileSearchPreferences extends ExtensionPreferences {
             try { openIgnoreFile(); } catch (_e) { }
         });
         indexGroup.add(ignoreRow);
+
+        const configRow = new Adw.ActionRow({
+            title: 'Advanced Configuration',
+            subtitle: '~/.config/fast-file-search/config.json (terminals, drag, intervals)',
+            activatable: true,
+        });
+        configRow.add_suffix(new Gtk.Image({ icon_name: 'preferences-system-symbolic' }));
+        configRow.connect('activated', () => {
+            try { openConfigFile(); } catch (_e) { }
+        });
+        indexGroup.add(configRow);
         page.add(indexGroup);
 
         // --- Live Watchers Group ---
         const statusGroup = new Adw.PreferencesGroup({
             title: 'Live Directory Watchers',
-            description: 'Checked folders are watched recursively (respecting ignore files and .git).',
+            description: 'Checked folders are watched recursively (respecting ignore rules).',
         });
         const statusRow = new Adw.ActionRow({
             title: 'Active Kernel Watches',
@@ -111,7 +130,12 @@ export default class FileSearchPreferences extends ExtensionPreferences {
         });
 
         const isDirty = () =>
-            serializeConfig(state.selected, state.excluded, state.maxDepth) !== savedSnapshot;
+            serializeStateSnapshot(
+                state.selected,
+                state.excluded,
+                state.maxDepth,
+                state.respectGitignore
+            ) !== savedSnapshot;
 
         const updateApplyBadge = () => {
             applyBtn.set_label(isDirty() ? 'Apply & Reload*' : 'Apply & Reload');
@@ -172,6 +196,10 @@ export default class FileSearchPreferences extends ExtensionPreferences {
 
         rebuildBtn.connect('clicked', async () => {
             rebuildBtn.set_sensitive(false);
+            if (isDirty()) {
+                savedSnapshot = saveConfigState(state);
+                updateApplyBadge();
+            }
             try {
                 await callManagerDbus('RebuildIndex');
                 refreshIndexStats();
@@ -182,11 +210,11 @@ export default class FileSearchPreferences extends ExtensionPreferences {
 
         applyBtn.connect('clicked', async () => {
             applyBtn.set_sensitive(false);
-            statusRow.set_subtitle('Starting watch reload…');
-            savedSnapshot = saveWatchesConfig(state.selected, state.excluded, state.maxDepth);
+            statusRow.set_subtitle('Starting config & watch reload…');
+            savedSnapshot = saveConfigState(state);
             updateApplyBadge();
             try {
-                await callManagerDbus('ReloadWatches');
+                await callManagerDbus('ReloadConfig');
                 stopWatchPoll();
                 watchPollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
                     refreshWatchStatus();
@@ -194,7 +222,7 @@ export default class FileSearchPreferences extends ExtensionPreferences {
                 });
             } catch (_e) {
                 applyBtn.set_sensitive(true);
-                statusRow.set_subtitle('Saved watches.json, but D-Bus ReloadWatches failed');
+                statusRow.set_subtitle('Saved config.json, but D-Bus ReloadConfig failed');
             }
         });
 
@@ -210,6 +238,12 @@ export default class FileSearchPreferences extends ExtensionPreferences {
         depthRow.connect('notify::selected', () => {
             state.maxDepth = DEPTH_OPTIONS[depthRow.get_selected()]?.value ?? 3;
             refreshAllVisible();
+            updateApplyBadge();
+            refreshWatchStatus();
+        });
+
+        gitignoreRow.connect('notify::active', () => {
+            state.respectGitignore = gitignoreRow.get_active();
             updateApplyBadge();
             refreshWatchStatus();
         });

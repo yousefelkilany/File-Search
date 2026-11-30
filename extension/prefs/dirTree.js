@@ -27,7 +27,7 @@ const DirNode = GObject.registerClass({
     get path() { return this._path; }
 });
 
-function listChildDirs(dirPath) {
+function listChildDirs(dirPath, indexCfg) {
     const dir = Gio.File.new_for_path(dirPath);
     let enumerator;
     try {
@@ -47,9 +47,9 @@ function listChildDirs(dirPath) {
             if (info.get_file_type() !== Gio.FileType.DIRECTORY)
                 continue;
             const name = info.get_name();
-            if (isSkippedDir(name))
-                continue;
             const childPath = dirPath === '/' ? `/${name}` : `${dirPath}/${name}`;
+            if (isSkippedDir(name, childPath, indexCfg))
+                continue;
             children.push(new DirNode(name, childPath));
         }
     } catch (_e) {
@@ -221,8 +221,13 @@ export function createWatcherTree(state, onMutated) {
         row.path = null;
     });
 
-    const rootModel = listChildDirs('/') ?? Gio.ListStore.new(DirNode);
-    const treeModel = Gtk.TreeListModel.new(rootModel, false, false, item => listChildDirs(item.path));
+    const rootModel = listChildDirs('/', state.indexCfg) ?? Gio.ListStore.new(DirNode);
+    const treeModel = Gtk.TreeListModel.new(
+        rootModel,
+        false,
+        false,
+        item => listChildDirs(item.path, state.indexCfg)
+    );
     const listView = new Gtk.ListView({
         model: new Gtk.NoSelection({ model: treeModel }),
         factory,

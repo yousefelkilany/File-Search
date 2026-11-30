@@ -1,13 +1,13 @@
 import Gio from 'gi://Gio';
 
-export function callManagerDbus(method) {
+export function callManagerDbus(method, paramsVariant = null) {
     return new Promise((resolve, reject) => {
         Gio.DBus.session.call(
             'org.local.FileSearch',
             '/org/local/FileSearch/SearchProvider',
             'org.local.FileSearch.Manager',
             method,
-            null,
+            paramsVariant,
             null,
             Gio.DBusCallFlags.NONE,
             30000,

@@ -7,16 +7,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::Notify;
 use zbus::{interface, OwnedVariant, Variant};
 
+use crate::config::{load_or_init_config, AppConfig};
 use crate::format::{format_size, get_pretty_date, guess_gicon, trunc_middle};
-use crate::index::{search_top_matches, FileIndex, MAX_RESULTS};
-use crate::launcher::launch_search_blocking;
+use crate::index::{search_top_matches, FileIndex};
+use crate::launcher::{drag_file, launch_search_blocking, open_terminal_in_dir};
 use crate::watcher::{
-    apply_watches_config, load_or_init_watches, read_max_user_watches, LiveDelta, WatchManager,
-    WatchStatus,
+    apply_watches_config, read_max_user_watches, LiveDelta, WatchManager, WatchStatus,
 };
 
 const NO_RESULTS_ID: &str = "__NO_RESULTS__";
-const RECENT_META_CAP: usize = 2_000;
 
 #[derive(Clone, Copy)]
 pub struct CachedMeta {
@@ -28,6 +27,7 @@ pub struct CachedMeta {
 pub struct FileSearchProvider {
     pub index: Arc<RwLock<FileIndex>>,
     pub delta: Arc<RwLock<LiveDelta>>,
+    pub cfg: Arc<RwLock<AppConfig>>,
     pub recent_meta: Mutex<HashMap<String, CachedMeta>>,
     pub home: String,
     pub home_slash: String,
@@ -38,34 +38,58 @@ pub struct FileSearchManager {
     pub watch_mgr: Arc<Mutex<WatchManager>>,
     pub watch_status: Arc<WatchStatus>,
     pub index: Arc<RwLock<FileIndex>>,
+    pub cfg: Arc<RwLock<AppConfig>>,
     pub indexing: Arc<AtomicBool>,
     pub rebuild_notify: Arc<Notify>,
     pub rt: tokio::runtime::Handle,
 }
 
-#[interface(name = "org.local.FileSearch.Manager")]
 impl FileSearchManager {
-    #[zbus(name = "ReloadWatches")]
-    async fn reload_watches(&self) -> bool {
+    fn trigger_config_and_watch_reload(&self) -> bool {
         if self.watch_status.reloading.swap(true, Ordering::SeqCst) {
             return false;
         }
 
         let mgr = Arc::clone(&self.watch_mgr);
         let status = Arc::clone(&self.watch_status);
+        let cfg_arc = Arc::clone(&self.cfg);
         self.rt.spawn_blocking(move || {
-            let cfg = load_or_init_watches();
-            let count = apply_watches_config(&mgr, &cfg);
+            let new_cfg = load_or_init_config();
+            {
+                let mut guard = cfg_arc.write().unwrap();
+                *guard = new_cfg.clone();
+            }
+            let count = apply_watches_config(&mgr, &new_cfg);
             status.reloading.store(false, Ordering::SeqCst);
             eprintln!(
-                "Reloaded watches: {} directories across {} roots (max_depth={:?}, excludes={})",
+                "Reloaded config & watches: {} directories across {} roots (max_depth={:?}, excludes={}, respect_gitignore={})",
                 count,
-                cfg.paths.len(),
-                cfg.max_depth,
-                cfg.excludes.len()
+                new_cfg.watchers.paths.len(),
+                new_cfg.watchers.max_depth,
+                new_cfg.watchers.excludes.len(),
+                new_cfg.index.respect_gitignore
             );
         });
         true
+    }
+}
+
+#[interface(name = "org.local.FileSearch.Manager")]
+impl FileSearchManager {
+    #[zbus(name = "ReloadConfig")]
+    async fn reload_config(&self) -> bool {
+        self.trigger_config_and_watch_reload()
+    }
+
+    #[zbus(name = "GetConfig")]
+    async fn get_config(&self) -> String {
+        let cfg = self.cfg.read().unwrap().clone();
+        serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".into())
+    }
+
+    #[zbus(name = "ReloadWatches")]
+    async fn reload_watches(&self) -> bool {
+        self.trigger_config_and_watch_reload()
     }
 
     #[zbus(name = "GetWatchStatus")]
@@ -82,6 +106,8 @@ impl FileSearchManager {
         if self.indexing.load(Ordering::Acquire) {
             return false;
         }
+        let new_cfg = load_or_init_config();
+        *self.cfg.write().unwrap() = new_cfg;
         self.rebuild_notify.notify_one();
         true
     }
@@ -96,6 +122,24 @@ impl FileSearchManager {
             index.last_scan_ms,
             self.indexing.load(Ordering::Relaxed),
         )
+    }
+
+    #[zbus(name = "OpenTerminal")]
+    async fn open_terminal(&self, path: String) -> (bool, String) {
+        let term_cfg = self.cfg.read().unwrap().terminal.clone();
+        match open_terminal_in_dir(&term_cfg, &path) {
+            Ok(()) => (true, String::new()),
+            Err(err) => (false, err),
+        }
+    }
+
+    #[zbus(name = "DragFile")]
+    async fn drag_file_dbus(&self, path: String) -> (bool, String) {
+        let drag_cfg = self.cfg.read().unwrap().drag.clone();
+        match drag_file(&drag_cfg, &path) {
+            Ok(()) => (true, String::new()),
+            Err(err) => (false, err),
+        }
     }
 }
 
@@ -113,6 +157,11 @@ impl FileSearchProvider {
             return Vec::new();
         }
 
+        let (max_results, recent_meta_cap) = {
+            let cfg = self.cfg.read().unwrap();
+            (cfg.index.max_results, cfg.ui.recent_meta_cap)
+        };
+
         let hits = {
             let index = self.index.read().unwrap();
             let delta = self.delta.read().unwrap();
@@ -122,7 +171,7 @@ impl FileSearchProvider {
                 &clean_terms,
                 &self.home,
                 &self.home_slash,
-                MAX_RESULTS,
+                max_results,
             )
         };
 
@@ -131,7 +180,7 @@ impl FileSearchProvider {
         }
 
         let mut cache = self.recent_meta.lock().unwrap();
-        if cache.len() > RECENT_META_CAP {
+        if cache.len() + hits.len() > recent_meta_cap {
             cache.clear();
         }
         let mut ids = Vec::with_capacity(hits.len());
@@ -163,6 +212,10 @@ impl FileSearchProvider {
         &self,
         identifiers: Vec<String>,
     ) -> Vec<HashMap<String, OwnedVariant>> {
+        let (dir_max, dir_fallback) = {
+            let cfg = self.cfg.read().unwrap();
+            (cfg.ui.desc_dir_max_chars, cfg.ui.desc_dir_fallback_chars)
+        };
         let cache = self.recent_meta.lock().unwrap();
 
         identifiers
@@ -204,14 +257,14 @@ impl FileSearchProvider {
                     (
                         format!(
                             "{}  •  {}  •  {}",
-                            trunc_middle(dir, 50),
+                            trunc_middle(dir, dir_max),
                             format_size(m.size),
                             get_pretty_date(m.mtime)
                         ),
                         m.is_dir,
                     )
                 } else {
-                    (trunc_middle(dir, 60), p.is_dir())
+                    (trunc_middle(dir, dir_fallback), p.is_dir())
                 };
 
                 meta.insert(
@@ -245,11 +298,12 @@ impl FileSearchProvider {
     async fn launch_search(&self, terms: Vec<String>, _timestamp: u32) {
         let index_arc = Arc::clone(&self.index);
         let delta_arc = Arc::clone(&self.delta);
+        let cfg_arc = Arc::clone(&self.cfg);
 
         let _ = self
             .rt
             .spawn_blocking(move || {
-                launch_search_blocking(&index_arc, &delta_arc, &terms);
+                launch_search_blocking(&index_arc, &delta_arc, &cfg_arc, &terms);
             })
             .await;
     }

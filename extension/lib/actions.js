@@ -19,27 +19,30 @@ function spawnAsync(argv, cwd = null) {
     }
 }
 
-function findTerminal() {
-    const candidates = ['ptyxis', 'kgx', 'gnome-terminal', 'x-terminal-emulator'];
-    return candidates.find(cmd => GLib.find_program_in_path(cmd) !== null) || null;
-}
-
-function findDragUtility() {
-    const home = GLib.get_home_dir();
-    const explicitPaths = [
-        `${home}/.cargo/bin/ripdrag`,
-        '/usr/local/bin/ripdrag',
-        '/usr/bin/ripdrag',
-        '/usr/local/bin/dragon-drop',
-        '/usr/local/bin/dragon',
-    ];
-    for (const p of explicitPaths) {
-        if (GLib.file_test(p, GLib.FileTest.IS_EXECUTABLE))
-            return p;
-    }
-    return ['ripdrag', 'dragon-drop', 'dragon'].find(
-        cmd => GLib.find_program_in_path(cmd) !== null
-    ) || null;
+function callManagerAction(method, path, onSuccess) {
+    Gio.DBus.session.call(
+        'org.local.FileSearch',
+        '/org/local/FileSearch/SearchProvider',
+        'org.local.FileSearch.Manager',
+        method,
+        new GLib.Variant('(s)', [path]),
+        null,
+        Gio.DBusCallFlags.NONE,
+        5000,
+        null,
+        (conn, res) => {
+            try {
+                const [ok, errMsg] = conn.call_finish(res).deepUnpack();
+                if (ok) {
+                    onSuccess?.();
+                } else {
+                    Main.notify('Fast File Search', errMsg || `${method} failed.`);
+                }
+            } catch (e) {
+                Main.notify('Fast File Search', `Service unavailable: ${e.message}`);
+            }
+        }
+    );
 }
 
 export function copyPath(path) {
@@ -48,13 +51,7 @@ export function copyPath(path) {
 }
 
 export function dragFile(path) {
-    const dragTool = findDragUtility();
-    if (!dragTool) {
-        Main.notify('Fast File Search', 'Drag tool not found. Install it: cargo install ripdrag');
-        return;
-    }
-    if (spawnAsync([dragTool, '-x', path]))
-        Main.overview.hide();
+    callManagerAction('DragFile', path, () => Main.overview.hide());
 }
 
 export function showInFileManager(path) {
@@ -92,23 +89,11 @@ function openContainingDir(path) {
 }
 
 export function openTerminalInDir(path) {
-    const dir = GLib.file_test(path, GLib.FileTest.IS_DIR) ? path : GLib.path_get_dirname(path);
-    const term = findTerminal();
-    if (!term) {
-        Main.notify('Fast File Search', 'No supported terminal emulator found.');
-        return;
-    }
-    const argsByTerm = {
-        ptyxis: ['ptyxis', '--new-window', '-d', dir],
-        kgx: ['kgx', '--working-directory', dir],
-        'gnome-terminal': ['gnome-terminal', '--working-directory', dir],
-    };
-    const ok = argsByTerm[term] ? spawnAsync(argsByTerm[term]) : spawnAsync([term], dir);
-    if (ok)
-        Main.overview.hide();
+    callManagerAction('OpenTerminal', path, () => Main.overview.hide());
 }
 
 export function openPath(path) {
     if (spawnAsync(['gio', 'open', path]))
         Main.overview.hide();
 }
+

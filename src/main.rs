@@ -1,4 +1,5 @@
 mod cache;
+mod config;
 mod dbus;
 mod format;
 mod index;
@@ -15,12 +16,11 @@ use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use zbus::Connection;
 
 use cache::{load_index_cache, save_index_cache};
+use config::load_or_init_config;
 use dbus::{FileSearchManager, FileSearchProvider};
 use index::{build_index, FileIndex};
+use launcher::{drag_file, open_terminal_in_dir};
 use watcher::{start_watcher, LiveDelta};
-
-const REFRESH_INTERVAL: Duration = Duration::from_secs(7200);
-const BOOT_SCAN_DELAY: Duration = Duration::from_secs(15);
 
 extern "C" {
     fn malloc_trim(pad: usize) -> i32;
@@ -28,21 +28,51 @@ extern "C" {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args().any(|a| a == "--launch") {
-        let conn = Connection::session().await?;
-        let empty: Vec<String> = Vec::new();
-        let _ = conn
-            .call_method(
-                Some("org.local.FileSearch"),
-                "/org/local/FileSearch/SearchProvider",
-                Some("org.gnome.Shell.SearchProvider2"),
-                "LaunchSearch",
-                &(empty, 0u32),
-            )
-            .await?;
-        return Ok(());
+    let mut args = std::env::args().skip(1);
+    if let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--launch" => {
+                let conn = Connection::session().await?;
+                let empty: Vec<String> = Vec::new();
+                let _ = conn
+                    .call_method(
+                        Some("org.local.FileSearch"),
+                        "/org/local/FileSearch/SearchProvider",
+                        Some("org.gnome.Shell.SearchProvider2"),
+                        "LaunchSearch",
+                        &(empty, 0u32),
+                    )
+                    .await?;
+                return Ok(());
+            }
+            "--open-terminal" => {
+                let target = args
+                    .next()
+                    .unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/".into()));
+                let cfg = load_or_init_config();
+                if let Err(err) = open_terminal_in_dir(&cfg.terminal, &target) {
+                    eprintln!("{err}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            "--drag" => {
+                let Some(target) = args.next() else {
+                    eprintln!("Usage: file-search-provider --drag <path>");
+                    std::process::exit(2);
+                };
+                let cfg = load_or_init_config();
+                if let Err(err) = drag_file(&cfg.drag, &target) {
+                    eprintln!("{err}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
     }
 
+    let cfg = Arc::new(RwLock::new(load_or_init_config()));
     let index = Arc::new(RwLock::new(FileIndex::default()));
     let delta = Arc::new(RwLock::new(LiveDelta::default()));
     let indexing = Arc::new(AtomicBool::new(false));
@@ -69,7 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => return Err(e.into()),
     }
 
-    let (watch_mgr, watch_status) = start_watcher(Arc::clone(&delta));
+    let (watch_mgr, watch_status) = start_watcher(Arc::clone(&delta), Arc::clone(&cfg));
     let obj_server = conn.object_server();
     obj_server
         .at(
@@ -77,6 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             FileSearchProvider {
                 index: Arc::clone(&index),
                 delta: Arc::clone(&delta),
+                cfg: Arc::clone(&cfg),
                 recent_meta: Mutex::new(HashMap::new()),
                 home,
                 home_slash,
@@ -91,6 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 watch_mgr,
                 watch_status,
                 index: Arc::clone(&index),
+                cfg: Arc::clone(&cfg),
                 indexing: Arc::clone(&indexing),
                 rebuild_notify: Arc::clone(&rebuild_notify),
                 rt,
@@ -114,8 +146,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
 
         if loaded_from_disk {
+            let boot_delay = Duration::from_secs(cfg.read().unwrap().index.boot_scan_delay_secs);
             tokio::select! {
-                _ = tokio::time::sleep(BOOT_SCAN_DELAY) => {}
+                _ = tokio::time::sleep(boot_delay) => {}
                 _ = rebuild_notify.notified() => {}
             }
         }
@@ -123,9 +156,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             indexing.store(true, Ordering::Release);
             let scan_start_seq = delta.read().unwrap().seq;
+            let index_cfg = cfg.read().unwrap().index.clone();
 
-            if let Ok(new_data) = tokio::task::spawn_blocking(|| {
-                let idx = build_index();
+            if let Ok(new_data) = tokio::task::spawn_blocking(move || {
+                let idx = build_index(&index_cfg);
                 if let Err(e) = save_index_cache(&idx) {
                     eprintln!("Failed to save index cache: {e}");
                 }
@@ -147,8 +181,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             indexing.store(false, Ordering::Release);
 
+            let refresh_interval =
+                Duration::from_secs(cfg.read().unwrap().index.refresh_interval_secs.max(60));
             tokio::select! {
-                _ = tokio::time::sleep(REFRESH_INTERVAL) => {}
+                _ = tokio::time::sleep(refresh_interval) => {}
                 _ = rebuild_notify.notified() => {}
             }
         }
