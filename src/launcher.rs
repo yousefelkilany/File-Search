@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local};
 
-use crate::config::{AppConfig, DragConfig, TerminalCandidate, TerminalConfig};
+use crate::config::{AppConfig, DragConfig, TerminalConfig};
 use crate::format::format_size;
 use crate::index::{entry_matches_prepared, prepare_terms, FileIndex};
 use crate::watcher::LiveDelta;

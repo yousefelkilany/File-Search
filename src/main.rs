@@ -4,6 +4,7 @@ mod dbus;
 mod format;
 mod index;
 mod launcher;
+mod query;
 mod watcher;
 
 use std::collections::HashMap;
@@ -18,7 +19,7 @@ use zbus::Connection;
 use cache::{load_index_cache, save_index_cache};
 use config::load_or_init_config;
 use dbus::{FileSearchManager, FileSearchProvider};
-use index::{build_index, FileIndex};
+use index::{build_index, FileIndex, SearchPool};
 use launcher::{drag_file, open_terminal_in_dir};
 use watcher::{start_watcher, LiveDelta};
 
@@ -79,13 +80,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rebuild_notify = Arc::new(Notify::new());
     let rt = tokio::runtime::Handle::current();
 
-    let home = std::env::var("HOME").unwrap_or_default();
-    let home_slash = if home.is_empty() {
-        String::new()
-    } else {
-        format!("{}/", home.trim_end_matches('/'))
-    };
-
     let conn = Connection::session().await?;
     match conn
         .request_name_with_flags("org.local.FileSearch", RequestNameFlags::empty())
@@ -109,8 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 delta: Arc::clone(&delta),
                 cfg: Arc::clone(&cfg),
                 recent_meta: Mutex::new(HashMap::new()),
-                home,
-                home_slash,
+                search_pool: SearchPool::default(),
                 rt: rt.clone(),
             },
         )
@@ -132,7 +125,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tokio::spawn(async move {
         let loaded_from_disk =
-            if let Ok(Some(cached)) = tokio::task::spawn_blocking(load_index_cache).await {
+            if let Ok(Some(mut cached)) = tokio::task::spawn_blocking(load_index_cache).await {
+                let cfg_snapshot = cfg.read().unwrap().clone();
+                cached.rebuild_dir_meta(&cfg_snapshot);
                 {
                     let mut guard = index.write().unwrap();
                     *guard = cached;
@@ -156,13 +151,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             indexing.store(true, Ordering::Release);
             let scan_start_seq = delta.read().unwrap().seq;
-            let index_cfg = cfg.read().unwrap().index.clone();
+            let app_cfg = cfg.read().unwrap().clone();
 
             if let Ok(new_data) = tokio::task::spawn_blocking(move || {
-                let idx = build_index(&index_cfg);
+                let mut idx = build_index(&app_cfg.index);
                 if let Err(e) = save_index_cache(&idx) {
                     eprintln!("Failed to save index cache: {e}");
                 }
+                idx.rebuild_dir_meta(&app_cfg);
                 idx
             })
             .await

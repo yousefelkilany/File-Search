@@ -147,6 +147,8 @@ pub(crate) fn read_cache<R: Read>(r: R, cached_ts: u64) -> Option<FileIndex> {
         name_chunks,
         dirs_buf,
         dir_offsets,
+        dir_meta: Vec::new(),
+        max_dir_root_bonus: 0,
         last_indexed_ts: cached_ts,
         last_scan_ms: 0,
     })
@@ -192,6 +194,8 @@ mod tests {
             name_chunks,
             dirs_buf,
             dir_offsets,
+            dir_meta: Vec::new(),
+            max_dir_root_bonus: 0,
             last_indexed_ts: 999,
             last_scan_ms: 42,
         }

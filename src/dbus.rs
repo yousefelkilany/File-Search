@@ -9,7 +9,7 @@ use zbus::{interface, OwnedVariant, Variant};
 
 use crate::config::{load_or_init_config, AppConfig};
 use crate::format::{format_size, get_pretty_date, guess_gicon, trunc_middle};
-use crate::index::{search_top_matches, FileIndex};
+use crate::index::{search_top_matches, FileIndex, SearchPool};
 use crate::launcher::{drag_file, launch_search_blocking, open_terminal_in_dir};
 use crate::watcher::{
     apply_watches_config, read_max_user_watches, LiveDelta, WatchManager, WatchStatus,
@@ -29,8 +29,7 @@ pub struct FileSearchProvider {
     pub delta: Arc<RwLock<LiveDelta>>,
     pub cfg: Arc<RwLock<AppConfig>>,
     pub recent_meta: Mutex<HashMap<String, CachedMeta>>,
-    pub home: String,
-    pub home_slash: String,
+    pub search_pool: SearchPool,
     pub rt: tokio::runtime::Handle,
 }
 
@@ -53,11 +52,16 @@ impl FileSearchManager {
         let mgr = Arc::clone(&self.watch_mgr);
         let status = Arc::clone(&self.watch_status);
         let cfg_arc = Arc::clone(&self.cfg);
+        let index_arc = Arc::clone(&self.index);
         self.rt.spawn_blocking(move || {
             let new_cfg = load_or_init_config();
             {
                 let mut guard = cfg_arc.write().unwrap();
                 *guard = new_cfg.clone();
+            }
+            {
+                let mut idx_guard = index_arc.write().unwrap();
+                idx_guard.rebuild_dir_meta(&new_cfg);
             }
             let count = apply_watches_config(&mgr, &new_cfg);
             status.reloading.store(false, Ordering::SeqCst);
@@ -157,10 +161,8 @@ impl FileSearchProvider {
             return Vec::new();
         }
 
-        let (max_results, recent_meta_cap) = {
-            let cfg = self.cfg.read().unwrap();
-            (cfg.index.max_results, cfg.ui.recent_meta_cap)
-        };
+        let cfg_snapshot = self.cfg.read().unwrap().clone();
+        let recent_meta_cap = cfg_snapshot.ui.recent_meta_cap;
 
         let hits = {
             let index = self.index.read().unwrap();
@@ -169,9 +171,8 @@ impl FileSearchProvider {
                 &index,
                 &delta,
                 &clean_terms,
-                &self.home,
-                &self.home_slash,
-                max_results,
+                &cfg_snapshot,
+                &self.search_pool,
             )
         };
 

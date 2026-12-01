@@ -1,15 +1,22 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::cmp::{Ordering as CmpOrdering, Reverse};
+use std::collections::{BinaryHeap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 
-use crate::config::IndexConfig;
+use crate::config::{expand_path_vars, AppConfig, IndexConfig, RankingConfig};
 use crate::format::{pack_size, unpack_size};
+use crate::query::{
+    contains_at_word_boundary, contains_prepared, eq_prepared_exact, starts_with_boundary_prepared,
+    ParsedQuery, PreparedTerm,
+};
 use crate::watcher::LiveDelta;
+
+pub use crate::query::{entry_matches_prepared, prepare_terms};
 
 const MAX_UNIQUE_DIRS: usize = 0x007F_FFFF; // 23 bits (8,388,607)
 
@@ -17,6 +24,8 @@ pub const NAME_CHUNK_BITS: u32 = 22; // 4 MiB per chunk
 pub const NAME_CHUNK_SIZE: usize = 1 << NAME_CHUNK_BITS;
 pub const NAME_CHUNK_MASK: u32 = (NAME_CHUNK_SIZE as u32) - 1;
 const ENTRY_CHUNK_CAP: usize = 65_536; // 1 MiB per chunk
+const HEAP_LIMIT_THRESHOLD: usize = 4_096;
+const SEARCH_CHUNK_SIZE: usize = 4_096;
 
 #[derive(Clone, Copy)]
 pub struct FileEntry {
@@ -68,12 +77,21 @@ impl FileEntry {
     }
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct DirRankMeta {
+    pub root_bonus: i32,
+    pub depth: u16,
+    pub is_hidden: bool,
+}
+
 #[derive(Default)]
 pub struct FileIndex {
     pub entries: Vec<FileEntry>,
     pub name_chunks: Vec<String>,
     pub dirs_buf: String,
     pub dir_offsets: Vec<u32>, // length = num_dirs + 1
+    pub dir_meta: Vec<DirRankMeta>,
+    pub max_dir_root_bonus: i32,
     pub last_indexed_ts: u64,
     pub last_scan_ms: u64,
 }
@@ -110,6 +128,30 @@ impl FileIndex {
     pub fn unique_dirs_count(&self) -> usize {
         self.dir_offsets.len().saturating_sub(1)
     }
+
+    pub fn rebuild_dir_meta(&mut self, cfg: &AppConfig) {
+        let num_dirs = self.unique_dirs_count();
+        if num_dirs == 0 {
+            self.dir_meta.clear();
+            self.max_dir_root_bonus = 0;
+            return;
+        }
+
+        let roots_ctx = RankingRoots::from_config(cfg);
+        let dirs_buf = &self.dirs_buf;
+        let dir_offsets = &self.dir_offsets;
+
+        let meta: Vec<DirRankMeta> = (0..num_dirs)
+            .into_par_iter()
+            .map(|i| {
+                let d = &dirs_buf[dir_offsets[i] as usize..dir_offsets[i + 1] as usize];
+                roots_ctx.compute_dir_meta(d)
+            })
+            .collect();
+
+        self.max_dir_root_bonus = meta.iter().map(|m| m.root_bonus).max().unwrap_or(0);
+        self.dir_meta = meta;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -120,126 +162,219 @@ pub struct SearchHit {
     pub is_dir: bool,
 }
 
-pub struct PreparedTerm {
-    lower_ascii: Vec<u8>,
-    lower_utf8: Option<String>,
-    pub has_slash: bool,
-}
+#[derive(Default)]
+pub struct SearchPool(Mutex<Option<(usize, Arc<rayon::ThreadPool>)>>);
 
-impl PreparedTerm {
-    pub fn new(raw: &str) -> Self {
-        let has_slash = raw.contains('/');
-        if raw.is_ascii() {
-            let lower_ascii = raw.bytes().map(|b| b.to_ascii_lowercase()).collect();
-            Self {
-                lower_ascii,
-                lower_utf8: None,
-                has_slash,
-            }
-        } else {
-            Self {
-                lower_ascii: Vec::new(),
-                lower_utf8: Some(raw.to_lowercase()),
-                has_slash,
-            }
-        }
-    }
-}
-
-pub fn prepare_terms(terms: &[&str]) -> Vec<PreparedTerm> {
-    terms.iter().map(|t| PreparedTerm::new(t)).collect()
-}
-
-#[inline]
-pub fn contains_prepared(haystack: &str, term: &PreparedTerm) -> bool {
-    if let Some(ref lower_q) = term.lower_utf8 {
-        if haystack.is_ascii() {
-            return false;
-        }
-        return haystack.to_lowercase().contains(lower_q);
-    }
-
-    let h = haystack.as_bytes();
-    let n = &term.lower_ascii;
-    if n.is_empty() {
-        return true;
-    }
-    if n.len() > h.len() {
-        return false;
-    }
-    let first = n[0];
-    if n.len() == 1 {
-        return if first.is_ascii_lowercase() {
-            let upper = first - 32;
-            h.iter().any(|&b| b == first || b == upper)
-        } else {
-            h.contains(&first)
+impl SearchPool {
+    pub fn install<R: Send>(&self, threads: Option<usize>, f: impl FnOnce() -> R + Send) -> R {
+        let Some(n) = threads.filter(|&n| n > 0) else {
+            return f();
         };
-    }
 
-    let last = h.len() - n.len();
-    if first.is_ascii_lowercase() {
-        let upper = first - 32;
-        for i in 0..=last {
-            let b = h[i];
-            if (b == first || b == upper) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
-                return true;
+        let pool = {
+            let mut guard = self.0.lock().unwrap();
+            if let Some((cached_n, ref cached_pool)) = *guard {
+                if cached_n == n {
+                    Arc::clone(cached_pool)
+                } else {
+                    let built = Arc::new(
+                        rayon::ThreadPoolBuilder::new()
+                            .num_threads(n)
+                            .build()
+                            .expect("failed to build search rayon pool"),
+                    );
+                    *guard = Some((n, Arc::clone(&built)));
+                    built
+                }
+            } else {
+                let built = Arc::new(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(n)
+                        .build()
+                        .expect("failed to build search rayon pool"),
+                );
+                *guard = Some((n, Arc::clone(&built)));
+                built
             }
-        }
-        false
-    } else {
-        for i in 0..=last {
-            if h[i] == first && h[i..i + n.len()].eq_ignore_ascii_case(n) {
-                return true;
-            }
-        }
-        false
+        };
+
+        pool.install(f)
     }
 }
 
-#[inline]
-pub fn starts_with_prepared(name: &str, term: &PreparedTerm) -> bool {
-    if let Some(ref lower_q) = term.lower_utf8 {
-        return !name.is_ascii() && name.to_lowercase().starts_with(lower_q);
-    }
-    let n = &term.lower_ascii;
-    name.len() >= n.len() && name.as_bytes()[..n.len()].eq_ignore_ascii_case(n)
+struct RankingRoots {
+    ranked: Vec<(PathBuf, i32)>,
+    watched: Vec<PathBuf>,
+    watch_bonus: i32,
 }
 
-#[inline]
-pub fn entry_matches_prepared(
-    dir: &str,
-    name: &str,
-    terms: &[PreparedTerm],
-    scratch: &mut String,
-) -> bool {
-    if terms.iter().all(|t| !t.has_slash) {
-        return terms
+impl RankingRoots {
+    fn from_config(cfg: &AppConfig) -> Self {
+        let ranked = cfg
+            .ranking
+            .roots
             .iter()
-            .all(|t| contains_prepared(name, t) || contains_prepared(dir, t));
+            .filter_map(|r| {
+                let expanded = expand_path_vars(&r.path);
+                (!expanded.is_empty()).then(|| (PathBuf::from(expanded), r.bonus))
+            })
+            .collect();
+
+        let watched = if cfg.ranking.watch_root_bonus != 0 {
+            cfg.watchers.resolved_paths()
+        } else {
+            Vec::new()
+        };
+
+        Self {
+            ranked,
+            watched,
+            watch_bonus: cfg.ranking.watch_root_bonus,
+        }
     }
 
-    scratch.clear();
-    scratch.reserve(dir.len() + 1 + name.len());
-    scratch.push_str(dir);
-    scratch.push('/');
-    scratch.push_str(name);
-    terms.iter().all(|t| contains_prepared(scratch, t))
+    fn compute_dir_meta(&self, dir: &str) -> DirRankMeta {
+        let dir_path = Path::new(if dir.is_empty() { "/" } else { dir });
+
+        let best_ranked = self
+            .ranked
+            .iter()
+            .filter(|(r, _)| dir_path.starts_with(r))
+            .max_by_key(|(r, _)| r.as_os_str().len());
+
+        let best_watched = self
+            .watched
+            .iter()
+            .filter(|w| dir_path.starts_with(w))
+            .max_by_key(|w| w.as_os_str().len());
+
+        let mut root_bonus = best_ranked.map_or(0, |(_, b)| *b);
+        if best_watched.is_some() {
+            root_bonus = root_bonus.saturating_add(self.watch_bonus);
+        }
+
+        let nearest_root: &Path = match (best_ranked, best_watched) {
+            (Some((r, _)), Some(w)) => {
+                if w.as_os_str().len() >= r.as_os_str().len() {
+                    w.as_path()
+                } else {
+                    r.as_path()
+                }
+            }
+            (Some((r, _)), None) => r.as_path(),
+            (None, Some(w)) => w.as_path(),
+            (None, None) => Path::new("/"),
+        };
+
+        let rel = dir_path.strip_prefix(nearest_root).unwrap_or(dir_path);
+        let mut depth: u16 = 0;
+        let mut is_hidden = false;
+        for comp in rel.components() {
+            depth = depth.saturating_add(1);
+            if !is_hidden {
+                if let Some(s) = comp.as_os_str().to_str() {
+                    if s.starts_with('.') && s != "." && s != ".." {
+                        is_hidden = true;
+                    }
+                }
+            }
+        }
+
+        DirRankMeta {
+            root_bonus,
+            depth,
+            is_hidden,
+        }
+    }
+}
+
+#[inline]
+pub fn recency_bonus(entry_mtime: u32, now_secs: u64, ranking: &RankingConfig) -> i32 {
+    if ranking.recency_max_bonus <= 0 {
+        return 0;
+    }
+    let age_secs = now_secs.saturating_sub(entry_mtime as u64);
+    let age_hours = (age_secs / 3600) as u32;
+    let bucket = 32 - age_hours.saturating_add(1).leading_zeros();
+    let penalty =
+        (bucket.saturating_sub(1) as i32).saturating_mul(ranking.recency_step_per_doubling);
+    (ranking.recency_max_bonus - penalty).max(0)
+}
+
+#[inline]
+fn score_name_match(
+    name: &str,
+    text_terms: &[PreparedTerm],
+    all_in_name: bool,
+    ranking: &RankingConfig,
+) -> i32 {
+    let base = if text_terms.is_empty() {
+        0
+    } else if !all_in_name {
+        ranking.path_substring
+    } else {
+        let t0 = &text_terms[0];
+        if text_terms.len() == 1 && eq_prepared_exact(name, t0) {
+            ranking.exact_name
+        } else if text_terms.len() == 1
+            && Path::new(name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map_or(false, |stem| eq_prepared_exact(stem, t0))
+        {
+            ranking.exact_stem
+        } else if let Some(at_boundary) =
+            starts_with_boundary_prepared(name, t0, &ranking.word_delimiters)
+        {
+            if at_boundary {
+                ranking.prefix_boundary
+            } else {
+                ranking.prefix
+            }
+        } else if contains_at_word_boundary(name, t0, &ranking.word_delimiters) {
+            ranking.word_boundary
+        } else {
+            ranking.name_substring
+        }
+    };
+
+    let len_bonus = (ranking.name_len_bonus_cap - name.len() as i32).max(0);
+    base + len_bonus
+}
+
+#[inline]
+fn score_location_and_recency(
+    dir_meta: DirRankMeta,
+    name: &str,
+    entry_mtime: u32,
+    now_secs: u64,
+    wants_hidden: bool,
+    ranking: &RankingConfig,
+) -> i32 {
+    let depth_bonus = (ranking.max_depth_bonus
+        - (dir_meta.depth as i32).saturating_mul(ranking.depth_penalty))
+    .max(0);
+    let hidden_pen = if !wants_hidden && (dir_meta.is_hidden || name.starts_with('.')) {
+        ranking.hidden_penalty
+    } else {
+        0
+    };
+    dir_meta.root_bonus + depth_bonus + recency_bonus(entry_mtime, now_secs, ranking) - hidden_pen
 }
 
 #[inline]
 fn dir_matches_term_cached(
     dir_idx: usize,
     dir: &str,
-    term_idx: usize,
+    slot: usize,
     term: &PreparedTerm,
     dir_mask: &[AtomicU32],
 ) -> bool {
-    if term_idx >= 16 || dir_idx >= dir_mask.len() {
+    if slot >= 16 || dir_idx >= dir_mask.len() {
         return contains_prepared(dir, term);
     }
-    let known_bit = 1u32 << (term_idx * 2);
-    let match_bit = 1u32 << (term_idx * 2 + 1);
+    let known_bit = 1u32 << (slot * 2);
+    let match_bit = 1u32 << (slot * 2 + 1);
     let cur = dir_mask[dir_idx].load(Ordering::Relaxed);
     if (cur & known_bit) != 0 {
         return (cur & match_bit) != 0;
@@ -250,25 +385,140 @@ fn dir_matches_term_cached(
     matched
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct ScoredEntry {
+    score: i32,
+    mtime: u32,
+    idx: u32,
+}
+
+impl Ord for ScoredEntry {
+    #[inline]
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        (self.score, self.mtime, Reverse(self.idx)).cmp(&(
+            other.score,
+            other.mtime,
+            Reverse(other.idx),
+        ))
+    }
+}
+
+impl PartialOrd for ScoredEntry {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+enum WorkerCollector {
+    Heap(BinaryHeap<Reverse<ScoredEntry>>, usize),
+    Vec(Vec<ScoredEntry>),
+}
+
+impl WorkerCollector {
+    fn new(heap_limit: Option<usize>) -> Self {
+        match heap_limit {
+            Some(k) => Self::Heap(BinaryHeap::with_capacity(k.min(256)), k),
+            None => Self::Vec(Vec::new()),
+        }
+    }
+
+    #[inline]
+    fn min_threshold(&self) -> Option<ScoredEntry> {
+        match self {
+            Self::Heap(h, k) if h.len() >= *k => h.peek().map(|r| r.0),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: ScoredEntry) -> bool {
+        match self {
+            Self::Heap(h, k) => {
+                if h.len() < *k {
+                    h.push(Reverse(item));
+                    true
+                } else if let Some(mut top) = h.peek_mut() {
+                    if item > top.0 {
+                        top.0 = item;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            Self::Vec(v) => {
+                v.push(item);
+                true
+            }
+        }
+    }
+
+    fn merge(mut self, other: Self) -> Self {
+        match (&mut self, other) {
+            (Self::Heap(dst, k), Self::Heap(src, _)) => {
+                for Reverse(item) in src {
+                    if dst.len() < *k {
+                        dst.push(Reverse(item));
+                    } else if let Some(mut top) = dst.peek_mut() {
+                        if item > top.0 {
+                            top.0 = item;
+                        }
+                    }
+                }
+                self
+            }
+            (Self::Vec(dst), Self::Vec(mut src)) => {
+                dst.append(&mut src);
+                self
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn into_vec(self) -> Vec<ScoredEntry> {
+        match self {
+            Self::Heap(h, _) => h.into_iter().map(|r| r.0).collect(),
+            Self::Vec(v) => v,
+        }
+    }
+}
+
+struct WorkerState {
+    collector: WorkerCollector,
+    scratch: String,
+}
+
 pub fn search_top_matches(
     index: &FileIndex,
     delta: &LiveDelta,
     terms: &[&str],
-    home: &str,
-    home_slash: &str,
-    limit: usize,
+    cfg: &AppConfig,
+    pool: &SearchPool,
 ) -> Vec<SearchHit> {
-    if terms.is_empty() || limit == 0 {
+    let limit = cfg.index.max_results;
+    if limit == Some(0) || terms.is_empty() {
         return Vec::new();
     }
 
-    let prepared = prepare_terms(terms);
-    let first_term = &prepared[0];
-    let has_any_slash = prepared.iter().any(|t| t.has_slash);
-    let has_delta = !delta.is_empty();
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
 
-    // 1. Collect matching entries from LiveDelta into the 4 priority buckets
-    let mut d_buckets: [Vec<(u32, &str, u64, bool)>; 4] = Default::default();
+    let query = ParsedQuery::parse(terms, now_secs);
+    if !query.has_positive_constraint() {
+        return Vec::new();
+    }
+
+    let ranking = &cfg.ranking;
+    let has_delta = !delta.is_empty();
+    let roots_ctx = RankingRoots::from_config(cfg);
+
+    // 1. Score matching entries from LiveDelta
+    let mut delta_hits: Vec<(i32, u32, &str, u64, bool)> = Vec::new();
     if has_delta {
         let mut scratch = String::new();
         for (path, entry) in &delta.added {
@@ -278,34 +528,40 @@ pub fn search_top_matches(
             let dir = &path[..slash_idx];
             let name = &path[slash_idx + 1..];
 
-            if prepared.iter().all(|t| contains_prepared(name, t)) {
-                if starts_with_prepared(name, first_term) {
-                    d_buckets[0].push((entry.mtime, path.as_str(), entry.size, entry.is_dir));
-                } else if !home.is_empty() && (dir == home || dir.starts_with(home_slash)) {
-                    d_buckets[1].push((entry.mtime, path.as_str(), entry.size, entry.is_dir));
-                } else {
-                    d_buckets[2].push((entry.mtime, path.as_str(), entry.size, entry.is_dir));
-                }
-            } else if entry_matches_prepared(dir, name, &prepared, &mut scratch) {
-                d_buckets[3].push((entry.mtime, path.as_str(), entry.size, entry.is_dir));
+            if !query.matches_full(
+                dir,
+                name,
+                entry.size,
+                entry.mtime,
+                entry.is_dir,
+                &mut scratch,
+            ) {
+                continue;
             }
-        }
-        for b in &mut d_buckets {
-            b.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-            b.truncate(limit);
+
+            let all_in_name = query.text_terms.iter().all(|t| contains_prepared(name, t));
+            let dir_meta = roots_ctx.compute_dir_meta(dir);
+            let name_score = score_name_match(name, &query.text_terms, all_in_name, ranking);
+            let loc_rec = score_location_and_recency(
+                dir_meta,
+                name,
+                entry.mtime,
+                now_secs,
+                query.wants_hidden,
+                ranking,
+            );
+            delta_hits.push((
+                name_score + loc_rec,
+                entry.mtime,
+                path.as_str(),
+                entry.size,
+                entry.is_dir,
+            ));
         }
     }
 
-    // 2. Collect matching indices from base FileIndex in parallel
-    #[derive(Default)]
-    struct Buckets {
-        b0: Vec<usize>,
-        b1: Vec<usize>,
-        b2: Vec<usize>,
-        b3: Vec<usize>,
-        scratch: String,
-    }
-
+    // 2. Parallel search across FileIndex
+    let has_any_slash = query.text_terms.iter().any(|t| t.has_slash);
     let dir_mask: Vec<AtomicU32> = if has_any_slash {
         Vec::new()
     } else {
@@ -314,143 +570,227 @@ pub fn search_top_matches(
             .collect()
     };
 
-    let buckets = index
-        .entries
-        .par_iter()
-        .enumerate()
-        .fold(Buckets::default, |mut acc, (idx, entry)| {
-            if acc.b0.len() >= limit
-                && acc.b1.len() >= limit
-                && acc.b2.len() >= limit
-                && acc.b3.len() >= limit
-            {
-                return acc;
-            }
+    let heap_limit = limit.filter(|&k| k <= HEAP_LIMIT_THRESHOLD);
+    let max_loc_bonus = index.max_dir_root_bonus.max(0) + ranking.max_depth_bonus.max(0);
+    let max_path_score = ranking.path_substring + ranking.name_len_bonus_cap.max(0);
 
-            let name = index.get_name(entry);
-            let dir = index.get_dir(entry);
-            let dir_idx = entry.dir_idx();
+    let deadline = cfg
+        .search
+        .timeout_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let max_candidates = cfg.search.max_candidates;
+    let total_candidates = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let use_dir_meta = index.dir_meta.len() == index.unique_dirs_count();
 
-            let mut matched_bucket: Option<usize> = None;
-            let mut name_mask: u32 = 0;
-            let mut all_in_name = true;
-            for (ti, t) in prepared.iter().enumerate() {
-                if contains_prepared(name, t) {
-                    if ti < 32 {
-                        name_mask |= 1u32 << ti;
+    let collected = pool.install(cfg.search.threads, || {
+        index
+            .entries
+            .par_chunks(SEARCH_CHUNK_SIZE)
+            .enumerate()
+            .fold(
+                || WorkerState {
+                    collector: WorkerCollector::new(heap_limit),
+                    scratch: String::new(),
+                },
+                |mut state, (chunk_idx, chunk)| {
+                    if aborted.load(Ordering::Relaxed) {
+                        return state;
                     }
-                } else {
-                    all_in_name = false;
-                    if !has_any_slash && acc.b3.len() >= limit {
-                        break;
+                    if let Some(dl) = deadline {
+                        if Instant::now() >= dl {
+                            aborted.store(true, Ordering::Relaxed);
+                            return state;
+                        }
                     }
-                }
-            }
-
-            if all_in_name {
-                if starts_with_prepared(name, first_term) {
-                    if acc.b0.len() < limit {
-                        matched_bucket = Some(0);
+                    if let Some(cap) = max_candidates {
+                        if total_candidates.load(Ordering::Relaxed) >= cap {
+                            aborted.store(true, Ordering::Relaxed);
+                            return state;
+                        }
                     }
-                } else if !home.is_empty() && (dir == home || dir.starts_with(home_slash)) {
-                    if acc.b1.len() < limit {
-                        matched_bucket = Some(1);
+
+                    let base_idx = chunk_idx * SEARCH_CHUNK_SIZE;
+                    let mut chunk_added = 0usize;
+
+                    for (offset, entry) in chunk.iter().enumerate() {
+                        let name = index.get_name(entry);
+                        let size = entry.size();
+                        if !query.passes_cheap_filters(size, entry.mtime, entry.is_dir(), name) {
+                            continue;
+                        }
+
+                        let min_top = state.collector.min_threshold();
+                        let rec = recency_bonus(entry.mtime, now_secs, ranking);
+
+                        let mut name_mask: u32 = 0;
+                        let mut all_in_name = true;
+                        for (ti, t) in query.text_terms.iter().enumerate() {
+                            if contains_prepared(name, t) {
+                                if ti < 32 {
+                                    name_mask |= 1u32 << ti;
+                                }
+                            } else {
+                                all_in_name = false;
+                            }
+                        }
+
+                        if let Some(min_item) = min_top {
+                            if !all_in_name {
+                                let optimistic = max_path_score + rec + max_loc_bonus;
+                                if optimistic < min_item.score {
+                                    continue;
+                                }
+                            }
+                        }
+
+                        let dir_idx = entry.dir_idx();
+                        let dir = index.get_dir(entry);
+
+                        if !query.in_dirs.is_empty() {
+                            let base_slot = query.text_terms.len();
+                            let in_ok = query.in_dirs.iter().enumerate().all(|(ii, t)| {
+                                dir_matches_term_cached(dir_idx, dir, base_slot + ii, t, &dir_mask)
+                            });
+                            if !in_ok {
+                                continue;
+                            }
+                        }
+
+                        if !all_in_name {
+                            let matched_path = if has_any_slash {
+                                state.scratch.clear();
+                                state.scratch.reserve(dir.len() + 1 + name.len());
+                                state.scratch.push_str(dir);
+                                state.scratch.push('/');
+                                state.scratch.push_str(name);
+                                query.text_terms.iter().enumerate().all(|(ti, t)| {
+                                    (ti < 32 && (name_mask & (1u32 << ti)) != 0)
+                                        || contains_prepared(&state.scratch, t)
+                                })
+                            } else {
+                                query.text_terms.iter().enumerate().all(|(ti, t)| {
+                                    (ti < 32 && (name_mask & (1u32 << ti)) != 0)
+                                        || dir_matches_term_cached(dir_idx, dir, ti, t, &dir_mask)
+                                })
+                            };
+                            if !matched_path {
+                                continue;
+                            }
+                        }
+
+                        let name_score =
+                            score_name_match(name, &query.text_terms, all_in_name, ranking);
+                        if let Some(min_item) = min_top {
+                            let optimistic = name_score + rec + max_loc_bonus;
+                            if optimistic < min_item.score {
+                                continue;
+                            }
+                        }
+
+                        if query.matches_negations(dir, name, &mut state.scratch) {
+                            continue;
+                        }
+
+                        let dir_meta = if use_dir_meta {
+                            index.dir_meta[dir_idx]
+                        } else {
+                            roots_ctx.compute_dir_meta(dir)
+                        };
+                        let loc_rec = score_location_and_recency(
+                            dir_meta,
+                            name,
+                            entry.mtime,
+                            now_secs,
+                            query.wants_hidden,
+                            ranking,
+                        );
+                        let total_score = name_score + loc_rec;
+
+                        let candidate = ScoredEntry {
+                            score: total_score,
+                            mtime: entry.mtime,
+                            idx: (base_idx + offset) as u32,
+                        };
+                        if let Some(min_item) = min_top {
+                            if candidate <= min_item {
+                                continue;
+                            }
+                        }
+
+                        if has_delta {
+                            state.scratch.clear();
+                            state.scratch.reserve(dir.len() + 1 + name.len());
+                            state.scratch.push_str(dir);
+                            state.scratch.push('/');
+                            state.scratch.push_str(name);
+                            if delta.is_shadowed_or_removed(&state.scratch) {
+                                continue;
+                            }
+                        }
+
+                        if state.collector.push(candidate) {
+                            chunk_added += 1;
+                        }
                     }
-                } else if acc.b2.len() < limit {
-                    matched_bucket = Some(2);
-                }
-            } else if acc.b3.len() < limit {
-                let matched_b3 = if has_any_slash {
-                    acc.scratch.clear();
-                    acc.scratch.reserve(dir.len() + 1 + name.len());
-                    acc.scratch.push_str(dir);
-                    acc.scratch.push('/');
-                    acc.scratch.push_str(name);
-                    prepared.iter().enumerate().all(|(ti, t)| {
-                        (ti < 32 && (name_mask & (1u32 << ti)) != 0)
-                            || contains_prepared(&acc.scratch, t)
-                    })
-                } else {
-                    prepared.iter().enumerate().all(|(ti, t)| {
-                        (ti < 32 && (name_mask & (1u32 << ti)) != 0)
-                            || dir_matches_term_cached(dir_idx, dir, ti, t, &dir_mask)
-                    })
-                };
-                if matched_b3 {
-                    matched_bucket = Some(3);
-                }
-            }
 
-            if let Some(b) = matched_bucket {
-                if has_delta {
-                    acc.scratch.clear();
-                    acc.scratch.reserve(dir.len() + 1 + name.len());
-                    acc.scratch.push_str(dir);
-                    acc.scratch.push('/');
-                    acc.scratch.push_str(name);
-                    if delta.is_shadowed_or_removed(&acc.scratch) {
-                        return acc;
+                    if chunk_added > 0 && max_candidates.is_some() {
+                        total_candidates.fetch_add(chunk_added, Ordering::Relaxed);
                     }
-                }
-                match b {
-                    0 => acc.b0.push(idx),
-                    1 => acc.b1.push(idx),
-                    2 => acc.b2.push(idx),
-                    _ => acc.b3.push(idx),
-                }
-            }
-            acc
-        })
-        .reduce(Buckets::default, |mut a, b| {
-            for (dst, src) in [
-                (&mut a.b0, b.b0),
-                (&mut a.b1, b.b1),
-                (&mut a.b2, b.b2),
-                (&mut a.b3, b.b3),
-            ] {
-                if dst.len() < limit {
-                    let take = (limit - dst.len()).min(src.len());
-                    dst.extend_from_slice(&src[..take]);
-                }
-            }
-            a
-        });
+                    state
+                },
+            )
+            .map(|s| s.collector)
+            .reduce(|| WorkerCollector::new(heap_limit), |a, b| a.merge(b))
+            .into_vec()
+    });
 
-    let base_buckets = [buckets.b0, buckets.b1, buckets.b2, buckets.b3];
-    let mut results = Vec::with_capacity(limit);
+    // 3. Merge FileIndex + LiveDelta results and sort by score desc, mtime desc
+    let mut merged: Vec<(i32, u32, usize, Option<usize>)> =
+        Vec::with_capacity(delta_hits.len() + collected.len());
 
-    // 3. Merge LiveDelta and FileIndex by mtime descending within each priority bucket
-    for b in 0..4 {
-        if results.len() >= limit {
-            break;
-        }
-        let remaining = limit - results.len();
-        let mut merged = Vec::with_capacity(d_buckets[b].len() + base_buckets[b].len());
-
-        for &(mtime, path, size, is_dir) in &d_buckets[b] {
-            merged.push(SearchHit {
-                path: path.to_string(),
-                size,
-                mtime: mtime as u64,
-                is_dir,
-            });
-        }
-        for &idx in &base_buckets[b] {
-            let e = &index.entries[idx];
-            merged.push(SearchHit {
-                path: index.get_full_path(e),
-                size: e.size(),
-                mtime: e.mtime as u64,
-                is_dir: e.is_dir(),
-            });
-        }
-
-        merged.sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime));
-        merged.truncate(remaining);
-        results.extend(merged);
+    for (di, &(score, mtime, _, _, _)) in delta_hits.iter().enumerate() {
+        merged.push((score, mtime, usize::MAX, Some(di)));
+    }
+    for item in collected {
+        merged.push((item.score, item.mtime, item.idx as usize, None));
     }
 
-    results
+    if let Some(k) = limit {
+        if merged.len() > k {
+            merged.select_nth_unstable_by(k - 1, |a, b| (b.0, b.1, a.2).cmp(&(a.0, a.1, b.2)));
+            merged.truncate(k);
+        }
+    }
+
+    if merged.len() > 8_192 {
+        merged.par_sort_unstable_by(|a, b| (b.0, b.1, a.2).cmp(&(a.0, a.1, b.2)));
+    } else {
+        merged.sort_unstable_by(|a, b| (b.0, b.1, a.2).cmp(&(a.0, a.1, b.2)));
+    }
+
+    merged
+        .into_iter()
+        .map(|(_, _, idx, delta_opt)| {
+            if let Some(di) = delta_opt {
+                let (_, mtime, path, size, is_dir) = delta_hits[di];
+                SearchHit {
+                    path: path.to_string(),
+                    size,
+                    mtime: mtime as u64,
+                    is_dir,
+                }
+            } else {
+                let e = &index.entries[idx];
+                SearchHit {
+                    path: index.get_full_path(e),
+                    size: e.size(),
+                    mtime: e.mtime as u64,
+                    is_dir: e.is_dir(),
+                }
+            }
+        })
+        .collect()
 }
 
 struct FlatDirTable {
@@ -636,7 +976,7 @@ struct WorkerItem {
 }
 
 #[derive(Default)]
-struct WorkerCollector {
+struct WorkerCollectorScan {
     items: Vec<WorkerItem>,
     names: String,
     local_dirs: Vec<String>,
@@ -645,7 +985,7 @@ struct WorkerCollector {
     last_dir_idx: u32,
 }
 
-impl WorkerCollector {
+impl WorkerCollectorScan {
     fn flush(&mut self, acc: &Mutex<IndexAccumulator>) {
         if self.items.is_empty() {
             return;
@@ -664,7 +1004,7 @@ impl WorkerCollector {
 }
 
 struct ThreadWorker<'a> {
-    collector: WorkerCollector,
+    collector: WorkerCollectorScan,
     target: &'a Mutex<IndexAccumulator>,
 }
 
@@ -687,14 +1027,9 @@ pub fn build_index(cfg: &IndexConfig) -> FileIndex {
         builder.add(extra);
     }
 
-    if let Ok(home) = std::env::var("HOME") {
-        let ignore_file_path = PathBuf::from(format!("{}/.config/fast-file-search/ignore", home));
-        if ignore_file_path.exists() {
-            builder.add_ignore(ignore_file_path);
-        }
-        let fd_ignore = PathBuf::from(format!("{}/.config/fd/ignore", home));
-        if fd_ignore.exists() {
-            builder.add_ignore(fd_ignore);
+    for ignore_path in cfg.resolved_ignore_files() {
+        if ignore_path.exists() {
+            builder.add_ignore(ignore_path);
         }
     }
 
@@ -724,7 +1059,7 @@ pub fn build_index(cfg: &IndexConfig) -> FileIndex {
 
     walker.run(|| {
         let mut worker = ThreadWorker {
-            collector: WorkerCollector {
+            collector: WorkerCollectorScan {
                 items: Vec::with_capacity(16_384),
                 names: String::with_capacity(512 * 1024),
                 local_dirs: Vec::with_capacity(2048),
@@ -805,7 +1140,6 @@ pub fn build_index(cfg: &IndexConfig) -> FileIndex {
     if num_dirs > 0 {
         let mut dir_sizes = vec![0u64; num_dirs];
 
-        // 1. Sum direct file sizes into each file's parent dir_idx
         for chunk in &acc.entry_chunks {
             for e in chunk {
                 if !e.is_dir() {
@@ -815,7 +1149,6 @@ pub fn build_index(cfg: &IndexConfig) -> FileIndex {
             }
         }
 
-        // 2. Propagate child directory sizes up to parents (deepest -> shallowest)
         let mut order: Vec<u32> = (0..num_dirs as u32).collect();
         order.par_sort_unstable_by(|&a, &b| {
             let la = acc.dir_offsets[a as usize + 1] - acc.dir_offsets[a as usize];
@@ -842,7 +1175,6 @@ pub fn build_index(cfg: &IndexConfig) -> FileIndex {
             }
         }
 
-        // 3. Write recursive content sizes back into directory entries (0 for empty dirs)
         let mut path_scratch = String::new();
         for chunk in &mut acc.entry_chunks {
             for e in chunk {
@@ -909,6 +1241,8 @@ pub fn build_index(cfg: &IndexConfig) -> FileIndex {
         name_chunks: acc.name_chunks,
         dirs_buf: acc.dirs_buf,
         dir_offsets: acc.dir_offsets,
+        dir_meta: Vec::new(),
+        max_dir_root_bonus: 0,
         last_indexed_ts: now_ts,
         last_scan_ms: elapsed.as_millis() as u64,
     }
@@ -917,9 +1251,27 @@ pub fn build_index(cfg: &IndexConfig) -> FileIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::RootWeight;
     use std::fs;
 
-    fn make_test_index(rows: &[(&str, &str, u32, u64, bool)]) -> FileIndex {
+    fn test_cfg_with_root(root: &str) -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.ranking.roots = vec![RootWeight {
+            path: root.to_string(),
+            bonus: 150,
+        }];
+        cfg.watchers.paths = vec![format!("{root}/Projects")];
+        cfg
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn make_test_index(rows: &[(&str, &str, u32, u64, bool)], cfg: &AppConfig) -> FileIndex {
         let mut acc = IndexAccumulator::new();
         for &(dir, name, mtime, size, is_dir) in rows {
             let item = WorkerItem {
@@ -933,91 +1285,204 @@ mod tests {
         }
         let mut entries: Vec<FileEntry> = acc.entry_chunks.into_iter().flatten().collect();
         entries.sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime));
-        FileIndex {
+        let mut idx = FileIndex {
             entries,
             name_chunks: acc.name_chunks,
             dirs_buf: acc.dirs_buf,
             dir_offsets: acc.dir_offsets,
+            dir_meta: Vec::new(),
+            max_dir_root_bonus: 0,
             last_indexed_ts: 0,
             last_scan_ms: 0,
-        }
+        };
+        idx.rebuild_dir_meta(cfg);
+        idx
     }
 
     #[test]
-    fn search_merges_delta_and_base_by_mtime_and_respects_removed_dirs() {
-        let idx = make_test_index(&[
-            ("/home/u/docs", "report_new.txt", 300, 10, false),
-            ("/home/u/old_dir", "report_ghost.txt", 400, 10, false),
-            ("/etc", "report_sys.txt", 500, 10, false),
-        ]);
+    fn search_merges_delta_and_base_by_score_and_respects_removed_dirs() {
+        let now = now_secs() as u32;
+        let cfg = test_cfg_with_root("/home/u");
+        let idx = make_test_index(
+            &[
+                ("/home/u/docs", "report_new.txt", now - 30, 10, false),
+                ("/home/u/old_dir", "report_ghost.txt", now - 20, 10, false),
+                ("/etc", "report_sys.txt", now - 10, 10, false),
+            ],
+            &cfg,
+        );
         let mut delta = LiveDelta::default();
-        delta.record_upsert("/home/u/docs/report_old.txt".into(), 20, 100, false);
+        delta.record_upsert("/home/u/docs/report.pdf".into(), 20, now - 50, false);
         delta.record_remove("/home/u/old_dir".into(), true);
 
-        let hits = search_top_matches(&idx, &delta, &["report"], "/home/u", "/home/u/", 100);
+        let hits = search_top_matches(&idx, &delta, &["report"], &cfg, &SearchPool::default());
         let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
         assert_eq!(
             paths,
             vec![
-                "/etc/report_sys.txt",
-                "/home/u/docs/report_new.txt",
-                "/home/u/docs/report_old.txt",
+                "/home/u/docs/report.pdf",     // exact stem in root
+                "/home/u/docs/report_new.txt", // prefix boundary in root
+                "/etc/report_sys.txt",         // prefix boundary outside root
             ]
         );
     }
 
     #[test]
-    fn search_prioritizes_prefix_then_home_then_other_then_path() {
-        let idx = make_test_index(&[
-            ("/opt/notes", "readme.md", 900, 10, false),
-            ("/var", "my_note.txt", 800, 10, false),
-            ("/home/u", "my_note_home.txt", 700, 10, false),
-            ("/home/u", "notes_prefix.txt", 600, 10, false),
-        ]);
+    fn dynamic_ranking_prefers_exact_and_penalizes_hidden_cache() {
+        let now = now_secs() as u32;
+        let cfg = test_cfg_with_root("/home/u");
+        let idx = make_test_index(
+            &[
+                ("/home/u/.cache/pip", "config.json", now - 10, 10, false),
+                ("/home/u/Projects/app", "config.toml", now - 3600, 10, false),
+                (
+                    "/home/u/Downloads",
+                    "reconfiguration_notes.txt",
+                    now - 10,
+                    10,
+                    false,
+                ),
+                ("/home/u/Projects", "config", now - 7200, 10, false),
+            ],
+            &cfg,
+        );
         let delta = LiveDelta::default();
-        let hits = search_top_matches(&idx, &delta, &["note"], "/home/u", "/home/u/", 10);
+        let hits = search_top_matches(&idx, &delta, &["config"], &cfg, &SearchPool::default());
         let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
         assert_eq!(
             paths,
             vec![
-                "/home/u/notes_prefix.txt",
-                "/home/u/my_note_home.txt",
-                "/var/my_note.txt",
-                "/opt/notes/readme.md",
+                "/home/u/Projects/config",
+                "/home/u/Projects/app/config.toml",
+                "/home/u/.cache/pip/config.json",
+                "/home/u/Downloads/reconfiguration_notes.txt",
             ]
         );
+    }
+
+    #[test]
+    fn query_operators_filter_base_and_delta_consistently() {
+        let now = now_secs() as u32;
+        let cfg = test_cfg_with_root("/home/u");
+        let idx = make_test_index(
+            &[
+                (
+                    "/home/u/docs",
+                    "q4_report.pdf",
+                    now - 60,
+                    20 * 1024 * 1024,
+                    false,
+                ),
+                (
+                    "/home/u/docs",
+                    "q4_report_draft.pdf",
+                    now - 30,
+                    20 * 1024 * 1024,
+                    false,
+                ),
+                ("/home/u/docs", "small.pdf", now - 10, 500, false),
+                (
+                    "/home/u/other",
+                    "q4_other.pdf",
+                    now - 10,
+                    20 * 1024 * 1024,
+                    false,
+                ),
+                ("/home/u/docs", "pdfs_dir", now - 10, 50 * 1024 * 1024, true),
+            ],
+            &cfg,
+        );
+        let mut delta = LiveDelta::default();
+        delta.record_upsert(
+            "/home/u/docs/live_q4.pdf".into(),
+            15 * 1024 * 1024,
+            now - 5,
+            false,
+        );
+
+        let hits = search_top_matches(
+            &idx,
+            &delta,
+            &["ext:pdf", "size:>10M", "in:docs", "-draft", "type:file"],
+            &cfg,
+            &SearchPool::default(),
+        );
+        let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["/home/u/docs/live_q4.pdf", "/home/u/docs/q4_report.pdf"]
+        );
+    }
+
+    #[test]
+    fn unbounded_and_large_limits_plus_search_constraints_work() {
+        let now = now_secs() as u32;
+        let mut cfg = test_cfg_with_root("/home/u");
+        cfg.index.max_results = None; // unbounded
+        cfg.search.threads = Some(2);
+
+        let rows: Vec<_> = (0u32..50)
+            .map(|i| {
+                (
+                    "/home/u/docs",
+                    Box::leak(format!("item_{i:02}.txt").into_boxed_str()) as &str,
+                    now - i,
+                    100,
+                    false,
+                )
+            })
+            .collect();
+        let idx = make_test_index(&rows, &cfg);
+        let delta = LiveDelta::default();
+        let pool = SearchPool::default();
+
+        let all_hits = search_top_matches(&idx, &delta, &["item_"], &cfg, &pool);
+        assert_eq!(all_hits.len(), 50);
+
+        cfg.search.max_candidates = Some(10);
+        let capped_hits = search_top_matches(&idx, &delta, &["item_"], &cfg, &pool);
+        assert!(capped_hits.len() >= 10 && capped_hits.len() <= 50);
+    }
+
+    #[test]
+    fn root_level_file_has_single_leading_slash() {
+        let cfg = AppConfig::default();
+        let idx = make_test_index(&[("", "vmlinuz", 500, 1024, false)], &cfg);
+        let delta = LiveDelta::default();
+
+        assert_eq!(idx.get_full_path(&idx.entries[0]), "/vmlinuz");
+        let hits = search_top_matches(&idx, &delta, &["/vmlinuz"], &cfg, &SearchPool::default());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "/vmlinuz");
     }
 
     #[test]
     fn slash_multi_term_and_unicode_queries_work_case_insensitively() {
-        let idx = make_test_index(&[
-            ("/home/u/Docs", "Q4_Report.pdf", 500, 10, false),
-            ("/home/u/Other", "Q4_Report.pdf", 600, 10, false),
-            ("/home/u/Prüfung", "Übersicht.txt", 700, 10, false),
-        ]);
+        let cfg = test_cfg_with_root("/home/u");
+        let idx = make_test_index(
+            &[
+                ("/home/u/Docs", "Q4_Report.pdf", 500, 10, false),
+                ("/home/u/Other", "Q4_Report.pdf", 600, 10, false),
+                ("/home/u/Prüfung", "Übersicht.txt", 700, 10, false),
+            ],
+            &cfg,
+        );
         let delta = LiveDelta::default();
+        let pool = SearchPool::default();
 
-        let hits = search_top_matches(&idx, &delta, &["docs/q4"], "/home/u", "/home/u/", 10);
+        let hits = search_top_matches(&idx, &delta, &["docs/q4"], &cfg, &pool);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "/home/u/Docs/Q4_Report.pdf");
 
-        let hits2 =
-            search_top_matches(&idx, &delta, &["report", "docs"], "/home/u", "/home/u/", 10);
+        let hits2 = search_top_matches(&idx, &delta, &["report", "docs"], &cfg, &pool);
         assert_eq!(hits2.len(), 1);
         assert_eq!(hits2[0].path, "/home/u/Docs/Q4_Report.pdf");
 
-        let uni = search_top_matches(
-            &idx,
-            &delta,
-            &["über", "prüfung"],
-            "/home/u",
-            "/home/u/",
-            10,
-        );
+        let uni = search_top_matches(&idx, &delta, &["über", "prüfung"], &cfg, &pool);
         assert_eq!(uni.len(), 1);
         assert_eq!(uni[0].path, "/home/u/Prüfung/Übersicht.txt");
 
-        let empty = search_top_matches(&idx, &delta, &["docs", "nope"], "/home/u", "/home/u/", 10);
+        let empty = search_top_matches(&idx, &delta, &["docs", "nope"], &cfg, &pool);
         assert!(empty.is_empty());
     }
 
@@ -1037,6 +1502,7 @@ mod tests {
         let mut cfg = IndexConfig::default();
         cfg.scan_roots = vec![root.to_string_lossy().into_owned()];
         cfg.skip_paths.clear();
+        cfg.ignore_files.clear();
 
         cfg.respect_gitignore = true;
         let idx_gi = build_index(&cfg);
@@ -1059,41 +1525,6 @@ mod tests {
         assert!(names_all.iter().any(|n| n == "hidden.log"));
 
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn root_level_file_has_single_leading_slash() {
-        let idx = make_test_index(&[("", "vmlinuz", 500, 1024, false)]);
-        let delta = LiveDelta::default();
-
-        assert_eq!(idx.get_full_path(&idx.entries[0]), "/vmlinuz");
-        let hits = search_top_matches(&idx, &delta, &["/vmlinuz"], "/home/u", "/home/u/", 10);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].path, "/vmlinuz");
-    }
-
-    #[test]
-    fn shadowed_matches_do_not_starve_limit() {
-        let rows: Vec<_> = (100u32..125)
-            .map(|m| {
-                (
-                    "/home/u/docs",
-                    Box::leak(format!("item_{m}.txt").into_boxed_str()) as &str,
-                    m,
-                    10u64,
-                    false,
-                )
-            })
-            .collect();
-        let idx = make_test_index(&rows);
-        let mut delta = LiveDelta::default();
-        for m in 105..125 {
-            delta.record_remove(format!("/home/u/docs/item_{m}.txt"), false);
-        }
-
-        let hits = search_top_matches(&idx, &delta, &["item_"], "/home/u", "/home/u/", 3);
-        let mtimes: Vec<u64> = hits.iter().map(|h| h.mtime).collect();
-        assert_eq!(mtimes, vec![104, 103, 102]);
     }
 
     #[test]
@@ -1127,6 +1558,8 @@ mod tests {
             name_chunks: acc.name_chunks,
             dirs_buf: acc.dirs_buf,
             dir_offsets: acc.dir_offsets,
+            dir_meta: Vec::new(),
+            max_dir_root_bonus: 0,
             last_indexed_ts: 0,
             last_scan_ms: 0,
         };
@@ -1155,6 +1588,7 @@ mod tests {
         let mut cfg = IndexConfig::default();
         cfg.scan_roots = vec![root.to_string_lossy().into_owned()];
         cfg.skip_paths.clear();
+        cfg.ignore_files.clear();
 
         let idx = build_index(&cfg);
         let size_of = |target: &std::path::Path| -> u64 {

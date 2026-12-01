@@ -151,16 +151,11 @@ impl LiveDelta {
     }
 }
 
-fn build_user_gitignore() -> Gitignore {
+fn build_user_gitignore(ignore_files: &[PathBuf]) -> Gitignore {
     let mut gb = GitignoreBuilder::new("/");
-    if let Ok(home) = std::env::var("HOME") {
-        let p1 = PathBuf::from(format!("{home}/.config/fast-file-search/ignore"));
-        if p1.exists() {
-            let _ = gb.add(p1);
-        }
-        let p2 = PathBuf::from(format!("{home}/.config/fd/ignore"));
-        if p2.exists() {
-            let _ = gb.add(p2);
+    for path in ignore_files {
+        if path.exists() {
+            let _ = gb.add(path);
         }
     }
     gb.build()
@@ -233,14 +228,10 @@ fn make_walk_builder(
     if let Some(d) = max_depth {
         builder.max_depth(Some(d));
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let p1 = PathBuf::from(format!("{home}/.config/fast-file-search/ignore"));
-        if p1.exists() {
-            builder.add_ignore(p1);
-        }
-        let p2 = PathBuf::from(format!("{home}/.config/fd/ignore"));
-        if p2.exists() {
-            builder.add_ignore(p2);
+
+    for path in index_cfg.resolved_ignore_files() {
+        if path.exists() {
+            builder.add_ignore(path);
         }
     }
     builder
@@ -268,8 +259,8 @@ fn make_walk_builder(
 }
 
 fn collect_desired_dirs(cfg: &WatchConfig, index_cfg: &IndexConfig) -> HashSet<PathBuf> {
-    let roots: Vec<PathBuf> = cfg.paths.iter().map(PathBuf::from).collect();
-    let excludes: Vec<PathBuf> = cfg.excludes.iter().map(PathBuf::from).collect();
+    let roots: Vec<PathBuf> = cfg.resolved_paths();
+    let excludes: Vec<PathBuf> = cfg.resolved_excludes();
     let mut desired_dirs = HashSet::new();
 
     for root in &roots {
@@ -552,13 +543,13 @@ fn apply_watches_config_inner(
 ) -> u32 {
     let desired_dirs = collect_desired_dirs(&cfg.watchers, &cfg.index);
     let new_gitignore = if load_user_ignore {
-        build_user_gitignore()
+        build_user_gitignore(&cfg.index.resolved_ignore_files())
     } else {
         Gitignore::empty()
     };
 
-    let new_roots: Vec<PathBuf> = cfg.watchers.paths.iter().map(PathBuf::from).collect();
-    let new_excludes: Vec<PathBuf> = cfg.watchers.excludes.iter().map(PathBuf::from).collect();
+    let new_roots = cfg.watchers.resolved_paths();
+    let new_excludes = cfg.watchers.resolved_excludes();
     let batch_size = cfg.watchers.apply_batch_size.max(1);
 
     let (to_unwatch, to_watch) = {
@@ -744,7 +735,7 @@ fn start_watcher_with_options(
     let cfg_snapshot = cfg_arc.read().unwrap().clone();
     let status = Arc::new(WatchStatus::default());
     let gi = if load_user_ignore {
-        build_user_gitignore()
+        build_user_gitignore(&cfg_snapshot.index.resolved_ignore_files())
     } else {
         Gitignore::empty()
     };
@@ -758,9 +749,9 @@ fn start_watcher_with_options(
     eprintln!(
         "Watching {} directories across {} roots (max_depth={:?}, excludes={})",
         count,
-        cfg_snapshot.watchers.paths.len(),
+        cfg_snapshot.watchers.resolved_paths().len(),
         cfg_snapshot.watchers.max_depth,
-        cfg_snapshot.watchers.excludes.len()
+        cfg_snapshot.watchers.resolved_excludes().len()
     );
 
     let mgr_bg = Arc::clone(&watch_mgr);
